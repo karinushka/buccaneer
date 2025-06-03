@@ -1,0 +1,13 @@
+[package]
+name = "commander"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+clap = "4.5.39"
+crossterm = "0.29.0"
+env_logger = "0.11.8"
+hidapi = "2.6.3"
+log = "0.4.27"
+ratatui = "0.29.0"
+stdext = "0.3.3"

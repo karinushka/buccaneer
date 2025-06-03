@@ -1,0 +1,232 @@
+use log::{debug, error, warn};
+use std::iter::Cycle;
+use std::ops::RangeInclusive;
+use std::{cell::RefCell, rc::Rc};
+
+use crate::cooler::{Cooler, REPORT_LENGTH, Sensor};
+
+const WRITE_PREFIX: u8 = 0x3f;
+const CMD_GET_STATUS: u8 = 0xff;
+const CMD_SET_COOLING: u8 = 0x14;
+
+// const FEATURE_COOLING: u16 = 0b000;
+// const FEATURE_COOLING2: u16 = 0b011;
+//
+// _FEATURE_LIGHTING = None
+// _CMD_SET_LIGHTING1 = 0b100
+// _CMD_SET_LIGHTING2 = 0b101
+// _CMD_SET_LIGHTING3 = 0b110
+//
+
+enum PumpMode {
+    Quiet = 0,
+    Balanced = 1,
+    Extreme = 2,
+}
+
+enum FanMode {
+    CustomProfile = 0,
+    ExternalSensor = 1,
+    FixedDuty = 2,
+    FixedRpm = 4,
+}
+
+pub struct HydroPlatinum<C: Cooler> {
+    inner: Rc<RefCell<InnerHydroPlatinum<C>>>,
+}
+
+#[derive(Debug)]
+struct InnerHydroPlatinum<C: Cooler> {
+    cooler: C,
+    sequence: Cycle<RangeInclusive<u8>>,
+    temperature: u16,
+    fan_duty: [u8; 3],
+    fan_speed: [u16; 3],
+}
+
+impl<C: Cooler + 'static> HydroPlatinum<C> {
+    fn calculate_crc8(data: &[u8]) -> u8 {
+        const POLYNOMIAL: u8 = 0x07;
+        let mut crc: u8 = 0x00; // Initial value
+
+        for &byte in data {
+            crc ^= byte; // XOR current CRC with the data byte
+
+            for _ in 0..8 {
+                // Process each bit of the byte
+                if (crc & 0x80) != 0 {
+                    // If MSB is 1
+                    crc = (crc << 1) ^ POLYNOMIAL;
+                } else {
+                    crc <<= 1;
+                }
+            }
+        }
+        crc
+    }
+
+    fn send_command(&self, command: u8, data: Option<&[u8]>) -> Result<Vec<u8>, String> {
+        let mut buf = [0u8; REPORT_LENGTH + 1];
+        buf[0] = 0x00; // Report ID (or 0)
+        buf[1] = WRITE_PREFIX;
+        buf[2] = self.inner.borrow_mut().sequence.next().unwrap() << 3;
+        buf[3] = command;
+        let start_at = 4;
+
+        if let Some(data) = data {
+            buf[start_at..start_at + data.len()].copy_from_slice(data);
+        }
+
+        buf[buf.len() - 1] = Self::calculate_crc8(&buf[2..buf.len() - 1]);
+
+        self.inner.borrow_mut().cooler.clear_enqueued_reports()?;
+        self.inner.borrow_mut().cooler.write(&buf[..])?;
+
+        let mut output = vec![0u8; REPORT_LENGTH];
+        if 0 == self.inner.borrow_mut().cooler.read(&mut output[..])? {
+            error!("Short read!");
+        }
+        let crc = Self::calculate_crc8(&output[1..output.len() - 1]);
+        if crc != output[output.len() - 1] {
+            warn!("CRC does not match: {crc} {}", output[output.len() - 1]);
+        }
+        Ok(output)
+    }
+
+    pub fn new(cooler: C) -> Result<Self, String> {
+        cooler.set_blocking_mode(false)?;
+
+        Ok(HydroPlatinum {
+            inner: Rc::new(RefCell::new(InnerHydroPlatinum {
+                cooler,
+                sequence: (1..=31).cycle(),
+                temperature: 0,
+                fan_duty: [0; 3],
+                fan_speed: [0; 3],
+            })),
+        })
+    }
+
+    pub fn get_sensor(&self) -> Box<dyn Sensor> {
+        Box::new(HydroPlatinumSensor {
+            hydro: HydroPlatinum {
+                inner: self.inner.clone(),
+            },
+        })
+    }
+
+    pub fn get_fan_duty(&self) -> Result<Vec<u8>, String> {
+        Ok(self.inner.borrow_mut().fan_duty.as_slice().to_vec())
+    }
+
+    pub fn get_fan_speed(&self) -> Result<Vec<u16>, String> {
+        Ok(self.inner.borrow_mut().fan_speed.as_slice().to_vec())
+    }
+
+    pub fn get_temperature(&self) -> Result<f32, String> {
+        let out = self.send_command(CMD_GET_STATUS, None)?;
+        self.inner.borrow_mut().temperature = out[8] as u16 * 100 + out[7] as u16 * 100 / 255;
+
+        [14, 21, 28] // [("Fan 1", 14), ("Fan 2", 21), ("Pump", 28)]
+            .into_iter()
+            .enumerate()
+            .for_each(|(idx, offset)| {
+                self.inner.borrow_mut().fan_duty[idx] = (out[offset] as u16 * 100 / 255) as u8;
+                self.inner.borrow_mut().fan_speed[idx] =
+                    u16::from_le_bytes([out[offset + 1], out[offset + 2]])
+            });
+
+        Ok(self.inner.borrow_mut().temperature as f32 / 100.0)
+    }
+
+    fn set_fan_duty(&self, duty: u8) -> Result<(), String> {
+        // # cooling data starts at offset 3 and ends just before the PEC byte
+        const SET_COOLING_DATA_LENGTH: usize = REPORT_LENGTH - 4;
+        const SET_COOLING_DATA_PREFIX: [u8; 8] = [0x0, 0xff, 0x5, 0xff, 0xff, 0xff, 0xff, 0xff];
+
+        const FAN_MODE_OFFSETS: [usize; 2] = [0x08, 0x0e];
+        const FAN_DUTY_OFFSETS: [usize; 2] = [0x08 + 5, 0x0e + 5];
+        // const FAN_PROFILE_OFFSETS: [usize; 2] = [0x1b, 0x29];
+
+        const PUMP_MODE_OFFSET: usize = 0x14;
+        const PROFILE_LENGTH_OFFSET: usize = 0x1a;
+        const PROFILE_LENGTH: u8 = 7;
+        // const CRITICAL_TEMPERATURE = 60
+
+        let mut data = [0u8; SET_COOLING_DATA_LENGTH];
+        data[0..SET_COOLING_DATA_PREFIX.len()].copy_from_slice(&SET_COOLING_DATA_PREFIX);
+        data[PROFILE_LENGTH_OFFSET] = PROFILE_LENGTH;
+
+        let ratio = (duty as u16 * 255 / 100) as u8;
+        debug!("set_fan_duty: {duty}% ({})", ratio);
+        for (offset, mode) in FAN_DUTY_OFFSETS.into_iter().zip(FAN_MODE_OFFSETS) {
+            data[offset] = ratio;
+            data[mode] = FanMode::FixedDuty as u8;
+        }
+        data[PUMP_MODE_OFFSET] = PumpMode::Balanced as u8;
+
+        self.send_command(CMD_SET_COOLING, Some(&data))?;
+
+        Ok(())
+    }
+}
+
+pub struct HydroPlatinumSensor<C: Cooler> {
+    hydro: HydroPlatinum<C>,
+}
+
+impl<C: Cooler + 'static> Sensor for HydroPlatinumSensor<C> {
+    fn get_temperature(&mut self) -> Result<f32, String> {
+        self.hydro.get_temperature()
+    }
+
+    fn set_fan_duty(&mut self, duty: u8) -> Result<(), String> {
+        self.hydro.set_fan_duty(duty)
+    }
+
+    fn get_status(&mut self) -> String {
+        format!(
+            r#"Liquid: {:.02} °C
+Top Fan: {}
+Bottom Fan: {}
+Pump: {}"#,
+            self.hydro.inner.borrow().temperature,
+            self.hydro.inner.borrow().fan_speed[0],
+            self.hydro.inner.borrow().fan_speed[1],
+            self.hydro.inner.borrow().fan_speed[2],
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::cooler::MockCooler;
+    use crate::hydro_platinum::*;
+
+    #[test]
+    fn test_get_temp() {
+        let mut cooler = MockCooler::new();
+        let mut resp = vec![0u8; REPORT_LENGTH];
+        resp[8] = 30;
+        resp[7] = 255 / 2;
+        cooler.add_response(vec![0u8, WRITE_PREFIX, 1 << 3, CMD_GET_STATUS], resp);
+        let hydro = HydroPlatinum::new(cooler).unwrap();
+        assert_eq!(hydro.get_temperature().unwrap(), 30.49);
+    }
+
+    #[test]
+    fn test_set_temp() {
+        let cooler = MockCooler::new();
+        let hydro = HydroPlatinum::new(cooler).unwrap();
+        _ = hydro.set_fan_duty(50);
+        println!("{:x?}", hydro.inner.borrow_mut().cooler.request);
+        assert_eq!(
+            hydro.inner.borrow_mut().cooler.request,
+            vec![
+                0, 63, 8, 20, 0, 255, 5, 255, 255, 255, 255, 255, 2, 0, 0, 0, 0, 127, 2, 0, 0, 0,
+                0, 127, 1, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 171
+            ]
+        );
+    }
+}
