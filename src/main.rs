@@ -4,7 +4,7 @@ use std::{
 };
 
 use clap::{Arg, Command};
-use commander_pro::CommanderPro;
+use commander_pro::{CommanderPro, MockCommanderDevice};
 use cooler::Sensor;
 use env_logger::Env;
 use hydro_platinum::HydroPlatinum;
@@ -704,21 +704,33 @@ fn main() -> Result<()> {
     let delta: u8 = *matches.get_one("delta").unwrap();
 
     let regulators = if mock_mode {
-        let sensor_first = MockSensor {
-            temp: 4000,
-            change_high: 40,
-            change_low: 30,
-            fan_duty: 20,
-        };
-        let sensor_second = MockSensor {
-            temp: 6000,
-            change_high: 60,
-            change_low: 40,
-            fan_duty: 20,
-        };
+        // let sensor_first = MockSensor {
+        //     temp: 4000,
+        //     change_high: 40,
+        //     change_low: 30,
+        //     fan_duty: 20,
+        // };
+        // let sensor_second = MockSensor {
+        //     temp: 6000,
+        //     change_high: 60,
+        //     change_low: 40,
+        //     fan_duty: 20,
+        // };
+        // vec![
+        //     Regulator::new(target_temp, Box::new(sensor_first)),
+        //     Regulator::new(target_temp, Box::new(sensor_second)),
+        // ]
+
+        let mock = MockCommanderDevice::new(4000, 50, 30);
+        let commander = CommanderPro::new(mock).unwrap();
+        let sensor1 = commander.get_sensor_top_fans(0);
+
+        let mock = MockCommanderDevice::new(4000, 60, 40);
+        let commander = CommanderPro::new(mock).unwrap();
+        let sensor2 = commander.get_sensor_top_fans(1);
         vec![
-            Regulator::new(target_temp, Box::new(sensor_first)),
-            Regulator::new(target_temp, Box::new(sensor_second)),
+            Regulator::new(target_temp, sensor1),
+            Regulator::new(target_temp, sensor2),
         ]
     } else {
         let device = cooler::open_device("H115i Platinum").and_then(HydroPlatinum::new);

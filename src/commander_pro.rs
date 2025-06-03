@@ -4,6 +4,7 @@ use std::{cell::RefCell, rc::Rc};
 use crate::cooler::{Cooler, REPORT_LENGTH, Sensor};
 
 #[derive(Debug)]
+#[repr(u8)]
 enum Command {
     GetFirmware = 0x02,
     GetBootloader = 0x06,
@@ -22,6 +23,22 @@ enum Command {
     // SetLedChannelState = 0x38,
     // LedEffect = 0x35,
     // LedCommit = 0x33,
+}
+
+impl TryFrom<u8> for Command {
+    type Error = String;
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Ok(match value {
+            0x02 => Command::GetFirmware,
+            0x06 => Command::GetBootloader,
+            0x10 => Command::GetTempConfig,
+            0x11 => Command::GetTemp,
+            0x20 => Command::GetFanModes,
+            0x21 => Command::GetFanRpm,
+            0x23 => Command::SetFanDuty,
+            _ => return Err("invalid value".to_string()),
+        })
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -193,6 +210,9 @@ impl<C: Cooler + 'static> Sensor for CommanderSensor<C> {
             r#"CPU: {:.02} °C
 GPU: {:.02} °C
 Bottom: {:.02} °C
+Top Fan 1: {}
+Top Fan 2: {}
+Top Fan 3: {}
 Back Fan: {}
 Bottom Fan: {}
 Fw: {}
@@ -200,6 +220,9 @@ Boot: {}"#,
             self.commander.get_temperature(1).unwrap_or_default(),
             self.commander.get_temperature(2).unwrap_or_default(),
             self.commander.get_temperature(3).unwrap_or_default(),
+            self.commander.get_fan_speed(0).unwrap_or_default(),
+            self.commander.get_fan_speed(1).unwrap_or_default(),
+            self.commander.get_fan_speed(2).unwrap_or_default(),
             self.commander.get_fan_speed(3).unwrap_or_default(),
             self.commander.get_fan_speed(4).unwrap_or_default(),
             self.commander.inner.borrow().fw_version,
@@ -208,29 +231,85 @@ Boot: {}"#,
     }
 }
 
+pub struct MockCommanderDevice {
+    response: Vec<u8>,
+    temp: u16,
+    fans: [u16; 5],
+    change_high: u8,
+    change_low: u8,
+}
+
+impl MockCommanderDevice {
+    pub fn new(temp: u16, change_high: u8, change_low: u8) -> Self {
+        Self {
+            response: vec![],
+            temp,
+            fans: [0u16; 5],
+            change_high,
+            change_low,
+        }
+    }
+}
+
+impl Cooler for MockCommanderDevice {
+    fn set_blocking_mode(&self, _: bool) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, String> {
+        buf[0..self.response.len()].copy_from_slice(&self.response);
+        let len = self.response.len();
+        self.response.clear();
+        Ok(len)
+    }
+
+    fn write(&mut self, data: &[u8]) -> Result<(), String> {
+        self.response = match Command::try_from(data[1])? {
+            Command::GetFirmware => vec![0, 1, 2, 3],
+            Command::GetBootloader => vec![0, 3, 4],
+            Command::GetTempConfig => vec![0, 1, 1, 1, 1, 0, 0, 0],
+            Command::GetFanModes => vec![0, 2, 2, 2, 0, 1, 1, 0, 0, 0],
+
+            Command::GetFanRpm => {
+                let fan = data[2] as usize;
+                assert!(fan < self.fans.len());
+                let mut buf = vec![0u8; REPORT_LENGTH];
+                buf[1..3].copy_from_slice(&self.fans[fan].to_be_bytes());
+                buf
+            }
+            Command::GetTemp => {
+                let mut buf = vec![0u8; REPORT_LENGTH];
+                buf[1..3].copy_from_slice(&self.temp.to_be_bytes());
+                buf
+            }
+            Command::SetFanDuty => {
+                const MAX_FAN_SPEED: u16 = 1000;
+                let fan = data[2] as usize;
+                let duty = data[3];
+                assert!(duty <= 100);
+                self.fans[fan] = duty as u16 * (MAX_FAN_SPEED / 100);
+
+                if duty > self.change_high {
+                    self.temp -= 100 + ((duty - self.change_high) / 10) as u16;
+                }
+                if duty < self.change_low {
+                    self.temp += 100;
+                }
+
+                vec![]
+            }
+        };
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::commander_pro::*;
-    use crate::cooler::MockCooler;
-
-    fn mock_cooler() -> MockCooler {
-        let mut cooler = MockCooler::new();
-        cooler.add_response(vec![0, Command::GetFirmware as u8], vec![0, 1, 2, 3]);
-        cooler.add_response(vec![0, Command::GetBootloader as u8], vec![0, 3, 4]);
-        cooler.add_response(
-            vec![0, Command::GetTempConfig as u8],
-            vec![0, 1, 1, 1, 1, 0, 0, 0],
-        );
-        cooler.add_response(
-            vec![0, Command::GetFanModes as u8],
-            vec![0, 2, 2, 2, 0, 1, 1, 0, 0, 0],
-        );
-        cooler
-    }
 
     #[test]
     fn test_init() {
-        let commander = CommanderPro::new(mock_cooler());
+        let commander = CommanderPro::new(MockCommanderDevice::new(4000, 60, 40));
         assert!(commander.is_ok());
 
         let commander = commander.unwrap();
@@ -261,25 +340,22 @@ mod tests {
 
     #[test]
     fn test_get_temp() {
-        let mut cooler = mock_cooler();
-        cooler.add_response(vec![0, Command::GetTemp as u8], vec![0, 1, 2]);
-        let commander = CommanderPro::new(cooler).unwrap();
-        assert_eq!(commander.get_temperature(0).unwrap(), 2.58);
+        let commander = CommanderPro::new(MockCommanderDevice::new(2580, 60, 40)).unwrap();
+        assert_eq!(commander.get_temperature(0).unwrap(), 25.8);
     }
 
     #[test]
     fn test_get_fan() {
-        let mut cooler = mock_cooler();
-        cooler.add_response(vec![0, Command::GetFanRpm as u8], vec![0, 1, 2]);
+        let mut cooler = MockCommanderDevice::new(4000, 60, 40);
+        cooler.fans[1] = 50;
         let commander = CommanderPro::new(cooler).unwrap();
-        assert_eq!(commander.get_fan_speed(0).unwrap(), 258);
+        commander.set_fan_duty(1, 50).unwrap();
+        assert_eq!(commander.get_fan_speed(1).unwrap(), 500);
     }
 
     #[test]
     fn test_set_fan() {
-        let mut cooler = mock_cooler();
-        cooler.add_response(vec![0, Command::SetFanDuty as u8, 1, 20], vec![0, 1, 2]);
-        let commander = CommanderPro::new(cooler).unwrap();
+        let commander = CommanderPro::new(MockCommanderDevice::new(4000, 60, 40)).unwrap();
         assert!(commander.set_fan_duty(1, 20).is_ok());
     }
 }
