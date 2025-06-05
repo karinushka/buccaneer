@@ -64,7 +64,7 @@ pub fn open_device(name: &str) -> Result<HidDevice, String> {
                 .map_err(|err| format!("Error opening device '{name}': {err}"));
         }
     }
-    Err(String::from("Unable to find device '{name}'"))
+    Err(format!("Unable to find device '{name}'"))
 }
 
 #[derive(Debug)]
