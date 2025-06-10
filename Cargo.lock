@@ -80,6 +80,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1b8e56985ec62d17e9c1001dc89c88ecd7dc08e47eba5ec7c29c7b5eeecde967"
 
 [[package]]
+name = "buccaneer"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "crossterm 0.29.0",
+ "env_logger",
+ "hidapi",
+ "log",
+ "ratatui",
+ "stdext",
+]
+
+[[package]]
 name = "cassowary"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -141,19 +154,6 @@ name = "colorchoice"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5b63caa9aa9397e2d9480a9b13673856c78d8ac123288526c37d7839f2a86990"
-
-[[package]]
-name = "commander"
-version = "0.1.0"
-dependencies = [
- "clap",
- "crossterm 0.29.0",
- "env_logger",
- "hidapi",
- "log",
- "ratatui",
- "stdext",
-]
 
 [[package]]
 name = "compact_str"
