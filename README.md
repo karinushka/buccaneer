@@ -10,6 +10,8 @@ This project provides a command-line application written in Rust for controlling
 - **Configurable Parameters**: Allows setting target temperature and control loop delta (tick rate) via command-line arguments.
 - **Mock Device Mode**: Includes mock implementations for development and testing without physical hardware.
 
+![Animated screenshot of Buccaneer in operation.](images/screenshot.gif)
+
 ## Supported Devices
 
 - Corsair Hydro Platinum series AIO Coolers
@@ -36,8 +38,8 @@ The application uses a PID (Proportional-Integral-Derivative) control loop to ma
 1.  **Clone the repository**:
 
     ```bash
-    git clone https://github.com/your-username/corsair-cooler-commander.git
-    cd corsair-cooler-commander
+    git clone https://github.com/karinushka/buccaneer.git
+    cd buccaneer
     ```
 
 2.  **Build the application**:
