@@ -38,6 +38,7 @@ enum FanMode {
     FixedRpm = 4,
 }
 
+/// Represents a Corsair Hydro Platinum AIO cooler device.
 pub struct HydroPlatinum<C: Cooler> {
     inner: Rc<RefCell<InnerHydroPlatinum<C>>>,
 }
@@ -51,6 +52,13 @@ struct InnerHydroPlatinum<C: Cooler> {
     fan_speed: [u16; 3],
 }
 
+/// Calculates the CRC8 checksum for a given slice of bytes using a specific polynomial.
+///
+/// # Arguments
+/// * `data` - The slice of bytes for which to calculate the CRC.
+///
+/// # Returns
+/// The calculated CRC8 checksum.
 fn calculate_crc8(data: &[u8]) -> u8 {
     const POLYNOMIAL: u8 = 0x07;
     let mut crc: u8 = 0x00; // Initial value
@@ -72,6 +80,16 @@ fn calculate_crc8(data: &[u8]) -> u8 {
 }
 
 impl<C: Cooler + 'static> HydroPlatinum<C> {
+    /// Sends a command to the Hydro Platinum device and reads its response.
+    ///
+    /// Includes sequence number and CRC calculation.
+    ///
+    /// # Arguments
+    /// * `command` - The command byte to send.
+    /// * `data` - Optional additional data bytes to include in the command packet.
+    ///
+    /// # Returns
+    /// A `Result` containing the response bytes, or an error string if the operation fails or CRC mismatches.
     fn send_command(&self, command: u8, data: Option<&[u8]>) -> Result<Vec<u8>, String> {
         let mut buf = [0u8; REPORT_LENGTH + 1];
         buf[0] = 0x00; // Report ID (or 0)
@@ -101,6 +119,15 @@ impl<C: Cooler + 'static> HydroPlatinum<C> {
         Ok(output)
     }
 
+    /// Creates a new `HydroPlatinum` instance.
+    ///
+    /// Initializes the internal state, including the sequence counter for commands.
+    ///
+    /// # Arguments
+    /// * `cooler` - The underlying `Cooler` device to interact with.
+    ///
+    /// # Returns
+    /// A `Result` containing the initialized `HydroPlatinum` instance, or an error string if initialization fails.
     pub fn new(cooler: C) -> Result<Self, String> {
         cooler.set_blocking_mode(false)?;
 
@@ -115,6 +142,10 @@ impl<C: Cooler + 'static> HydroPlatinum<C> {
         })
     }
 
+    /// Creates a `HydroPlatinumSensor` instance, allowing temperature readings and fan control.
+    ///
+    /// # Returns
+    /// A boxed `Sensor` trait object.
     pub fn get_sensor(&self) -> Box<dyn Sensor> {
         Box::new(HydroPlatinumSensor {
             hydro: HydroPlatinum {
@@ -123,14 +154,28 @@ impl<C: Cooler + 'static> HydroPlatinum<C> {
         })
     }
 
+    /// Retrieves the current fan duty cycles for all fans on the Hydro Platinum.
+    ///
+    /// # Returns
+    /// A `Result` containing a `Vec<u8>` of duty cycles (0-100%), or an error string if the reading fails.
     pub fn get_fan_duty(&self) -> Result<Vec<u8>, String> {
         Ok(self.inner.borrow_mut().fan_duty.as_slice().to_vec())
     }
 
+    /// Retrieves the current fan speeds (RPM) for all fans on the Hydro Platinum.
+    ///
+    /// # Returns
+    /// A `Result` containing a `Vec<u16>` of fan speeds, or an error string if the reading fails.
     pub fn get_fan_speed(&self) -> Result<Vec<u16>, String> {
         Ok(self.inner.borrow_mut().fan_speed.as_slice().to_vec())
     }
 
+    /// Retrieves the current liquid temperature from the Hydro Platinum cooler.
+    ///
+    /// Also updates internal fan duty and speed states from the device's status report.
+    ///
+    /// # Returns
+    /// A `Result` containing the temperature as an `f32`, or an error string if the reading fails.
     pub fn get_temperature(&self) -> Result<f32, String> {
         let out = self.send_command(CMD_GET_STATUS, None)?;
         self.inner.borrow_mut().temperature = out[8] as u16 * 100 + out[7] as u16 * 100 / 255;
@@ -147,6 +192,13 @@ impl<C: Cooler + 'static> HydroPlatinum<C> {
         Ok(self.inner.borrow_mut().temperature as f32 / 100.0)
     }
 
+    /// Sets the fan duty cycle (speed) for all controllable fans on the Hydro Platinum.
+    ///
+    /// # Arguments
+    /// * `duty` - The desired fan duty cycle as a percentage (0-100).
+    ///
+    /// # Returns
+    /// A `Result` indicating success or an error string if the operation fails.
     fn set_fan_duty(&self, duty: u8) -> Result<(), String> {
         // # cooling data starts at offset 3 and ends just before the PEC byte
         const SET_COOLING_DATA_LENGTH: usize = REPORT_LENGTH - 4;
@@ -175,19 +227,35 @@ impl<C: Cooler + 'static> HydroPlatinum<C> {
     }
 }
 
+/// An implementation of the `Sensor` trait for a Hydro Platinum cooler.
 pub struct HydroPlatinumSensor<C: Cooler> {
     hydro: HydroPlatinum<C>,
 }
 
 impl<C: Cooler + 'static> Sensor for HydroPlatinumSensor<C> {
+    /// Retrieves the liquid temperature from the associated Hydro Platinum device.
+    ///
+    /// # Returns
+    /// A `Result` containing the temperature as an `f32`, or an error string if the reading fails.
     fn get_temperature(&mut self) -> Result<f32, String> {
         self.hydro.get_temperature()
     }
 
+    /// Sets the fan duty cycle for the Hydro Platinum's fans.
+    ///
+    /// # Arguments
+    /// * `duty` - The desired fan duty cycle as a percentage (0-100).
+    ///
+    /// # Returns
+    /// A `Result` indicating success or an error string if the operation fails.
     fn set_fan_duty(&mut self, duty: u8) -> Result<(), String> {
         self.hydro.set_fan_duty(duty)
     }
 
+    /// Retrieves a formatted status string for the Hydro Platinum, including liquid temperature and fan/pump speeds.
+    ///
+    /// # Returns
+    /// A `String` containing the status information.
     fn get_status(&mut self) -> String {
         format!(
             r#"Liquid: {:.02} °C
@@ -211,6 +279,12 @@ pub struct MockHydroDevice {
 }
 
 impl MockHydroDevice {
+    /// Creates a new `MockHydroDevice` instance.
+    ///
+    /// # Arguments
+    /// * `temp` - Initial mock temperature in hundredths of a degree Celsius (e.g., 4000 for 40.00°C).
+    /// * `change_high` - Duty cycle threshold above which temperature decreases.
+    /// * `change_low` - Duty cycle threshold below which temperature increases.
     pub fn new(temp: u16, change_high: u8, change_low: u8) -> Self {
         Self {
             response: vec![],

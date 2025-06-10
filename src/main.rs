@@ -21,6 +21,7 @@ mod commander_pro;
 mod cooler;
 mod hydro_platinum;
 
+/// A PID (Proportional-Integral-Derivative) controller for temperature regulation.
 #[derive(Debug)]
 struct PIDController {
     pub target: f32,
@@ -33,6 +34,12 @@ struct PIDController {
 }
 
 impl PIDController {
+    /// Creates a new `PIDController` with a specified target temperature.
+    ///
+    /// Initializes PID gains (`p_value`, `d_value`, `i_value`) and internal state.
+    ///
+    /// # Arguments
+    /// * `target` - The desired target temperature.
     pub fn new(target: f32) -> Self {
         Self {
             target,
@@ -45,6 +52,16 @@ impl PIDController {
         }
     }
 
+    /// Calculates the control output based on the current input, elapsed time, and PID parameters.
+    ///
+    /// The output is clamped between 0.0 and 1.0.
+    ///
+    /// # Arguments
+    /// * `input` - The current measured temperature.
+    /// * `passed` - The duration that has passed since the last control calculation.
+    ///
+    /// # Returns
+    /// The calculated control output, typically representing a fan duty ratio (0.0 to 1.0).
     pub fn control<T>(&mut self, input: T, passed: Duration) -> f32
     where
         T: Into<f32> + Copy + std::fmt::Debug,
@@ -61,6 +78,7 @@ impl PIDController {
     }
 }
 
+/// Manages a single cooling sensor and its associated PID controller, handling rendering and updates.
 struct Regulator {
     controller: PIDController,
     temp_history: Vec<(f64, f64)>,
@@ -69,6 +87,11 @@ struct Regulator {
 }
 
 impl Regulator {
+    /// Creates a new `Regulator` instance.
+    ///
+    /// # Arguments
+    /// * `target` - The target temperature for the PID controller.
+    /// * `sensor` - A boxed `Sensor` trait object representing the cooling device's sensor.
     pub fn new(target: f32, sensor: Box<dyn Sensor>) -> Self {
         Self {
             controller: PIDController::new(target),
@@ -78,6 +101,12 @@ impl Regulator {
         }
     }
 
+    /// Renders the regulator's status, temperature graph, and fan speed sparkline to the TUI frame.
+    ///
+    /// # Arguments
+    /// * `frame` - The `ratatui::Frame` to draw on.
+    /// * `area` - The `Rect` representing the drawing area for this regulator.
+    /// * `focused` - A boolean indicating if this regulator is currently focused in the UI.
     pub fn render(&mut self, frame: &mut Frame, area: Rect, focused: bool) {
         let border_color = if focused { Color::Blue } else { Color::White };
         let main_block = Block::bordered()
@@ -97,6 +126,11 @@ impl Regulator {
         self.render_status(frame, bottom_split[1]);
     }
 
+    /// Renders the detailed status block using the `Sensor::get_status` method.
+    ///
+    /// # Arguments
+    /// * `frame` - The `ratatui::Frame` to draw on.
+    /// * `rect` - The `Rect` for the status block.
     fn render_status(&mut self, frame: &mut Frame, rect: Rect) {
         let text_block = Block::bordered()
             .border_type(BorderType::Rounded)
@@ -106,6 +140,11 @@ impl Regulator {
         frame.render_widget(paragraph, rect);
     }
 
+    /// Renders a sparkline graph of historical fan speeds.
+    ///
+    /// # Arguments
+    /// * `frame` - The `ratatui::Frame` to draw on.
+    /// * `rect` - The `Rect` for the fan speed sparkline.
     fn render_fan_speed(&self, frame: &mut Frame, rect: Rect) {
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
@@ -118,6 +157,11 @@ impl Regulator {
         frame.render_widget(sparkline, rect);
     }
 
+    /// Renders a chart displaying the historical temperature readings.
+    ///
+    /// # Arguments
+    /// * `frame` - The `ratatui::Frame` to draw on.
+    /// * `rect` - The `Rect` for the temperature graph.
     fn render_temp_graph(&self, frame: &mut Frame, rect: Rect) {
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
@@ -156,6 +200,12 @@ impl Regulator {
         frame.render_widget(chart, rect);
     }
 
+    /// Updates the regulator's state, calculates new fan duty, and records historical data.
+    ///
+    /// This method should be called periodically (e.g., on each application tick).
+    ///
+    /// # Arguments
+    /// * `elapsed` - The duration that has passed since the last tick.
     fn tick(&mut self, elapsed: Duration) {
         const MAX_SAMPLES: usize = 90;
 
@@ -179,6 +229,7 @@ impl Regulator {
     }
 }
 
+/// The main application struct, holding multiple `Regulator` instances and managing the TUI loop.
 struct App {
     delta: u8,
     regulators: Vec<Regulator>,
@@ -186,6 +237,10 @@ struct App {
 }
 
 impl App {
+    /// Draws all `Regulator` instances to the terminal frame.
+    ///
+    /// # Arguments
+    /// * `frame` - The `ratatui::Frame` to draw on.
     fn draw(&mut self, frame: &mut Frame) {
         let stripes = Layout::vertical(vec![
             Constraint::Min(20),
@@ -198,6 +253,13 @@ impl App {
         }
     }
 
+    /// Runs the main application loop, handling TUI rendering, event polling, and regulator updates.
+    ///
+    /// # Arguments
+    /// * `terminal` - The `DefaultTerminal` instance for TUI interaction.
+    ///
+    /// # Returns
+    /// A `Result` indicating success or an I/O error if the TUI operations fail.
     fn run(mut self, mut terminal: DefaultTerminal) -> Result<()> {
         let tick_rate = Duration::from_secs(self.delta as u64);
         // let tick_rate = Duration::from_millis(500);
@@ -236,6 +298,13 @@ impl App {
     }
 }
 
+/// The application's entry point.
+///
+/// Initializes logging, parses command-line arguments, sets up cooling devices (real or mock),
+/// creates `Regulator` instances, and starts the TUI application loop.
+///
+/// # Returns
+/// An `io::Result` indicating the overall success or failure of the application.
 fn main() -> Result<()> {
     env_logger::Builder::from_env(Env::default().default_filter_or("info")).init();
 

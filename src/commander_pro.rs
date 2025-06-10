@@ -27,6 +27,13 @@ enum Command {
 
 impl TryFrom<u8> for Command {
     type Error = String;
+    /// Tries to convert a `u8` value into a `Command` enum variant.
+    ///
+    /// # Arguments
+    /// * `value` - The `u8` byte representing the command.
+    ///
+    /// # Returns
+    /// A `Result` containing the `Command` variant, or an error string if the value is invalid.
     fn try_from(value: u8) -> Result<Self, Self::Error> {
         Ok(match value {
             0x02 => Command::GetFirmware,
@@ -48,6 +55,7 @@ pub enum FanMode {
     Pwm = 2,
 }
 
+/// Represents a Corsair Commander Pro device.
 pub struct CommanderPro<C: Cooler> {
     inner: Rc<RefCell<InnerCommanderPro<C>>>,
 }
@@ -62,6 +70,15 @@ struct InnerCommanderPro<C: Cooler> {
 }
 
 impl<C: Cooler + 'static> CommanderPro<C> {
+    /// Sends a command to the Commander Pro device and reads its response.
+    ///
+    /// # Arguments
+    /// * `cooler` - A mutable reference to the underlying `Cooler` device.
+    /// * `command` - The `Command` to send.
+    /// * `data` - Optional additional data bytes to include in the command packet.
+    ///
+    /// # Returns
+    /// A `Result` containing the response bytes, or an error string if the operation fails.
     fn send_command(
         cooler: &mut C,
         command: Command,
@@ -85,6 +102,14 @@ impl<C: Cooler + 'static> CommanderPro<C> {
         Ok(output)
     }
 
+    /// Creates a new `CommanderPro` instance, initializing it by reading firmware, bootloader,
+    /// sensor configurations, and fan modes from the device.
+    ///
+    /// # Arguments
+    /// * `cooler` - The underlying `Cooler` device to interact with.
+    ///
+    /// # Returns
+    /// A `Result` containing the initialized `CommanderPro` instance, or an error string if initialization fails.
     pub fn new(mut cooler: C) -> Result<Self, String> {
         cooler.set_blocking_mode(false)?;
 
@@ -131,14 +156,30 @@ impl<C: Cooler + 'static> CommanderPro<C> {
         })
     }
 
+    /// Returns the number of temperature sensors detected on the Commander Pro.
+    ///
+    /// # Returns
+    /// The number of available sensors.
     pub fn sensors(&self) -> usize {
         self.inner.borrow_mut().sensors.len()
     }
 
+    /// Returns the number of fan channels detected on the Commander Pro.
+    ///
+    /// # Returns
+    /// The number of available fan channels.
     pub fn fans(&self) -> usize {
         self.inner.borrow_mut().fans.len()
     }
 
+    /// Creates a `CommanderSensor` instance configured to read temperature from a specific sensor
+    /// and control a predefined set of top fans.
+    ///
+    /// # Arguments
+    /// * `sensor` - The index of the temperature sensor to use (0-indexed).
+    ///
+    /// # Returns
+    /// A boxed `Sensor` trait object.
     pub fn get_sensor_top_fans(&self, sensor: u8) -> Box<dyn Sensor> {
         Box::new(CommanderSensor {
             commander: CommanderPro {
@@ -149,6 +190,16 @@ impl<C: Cooler + 'static> CommanderPro<C> {
         })
     }
 
+    /// Retrieves the current RPM (Revolutions Per Minute) of a specific fan.
+    ///
+    /// # Arguments
+    /// * `fan` - The index of the fan to query (0-indexed).
+    ///
+    /// # Panics
+    /// If `fan` is out of bounds for the number of available fans.
+    ///
+    /// # Returns
+    /// A `Result` containing the fan speed in RPM as a `u16`, or an error string if the reading fails.
     pub fn get_fan_speed(&self, fan: u8) -> Result<u16, String> {
         assert!(fan < self.inner.borrow_mut().fans.len() as u8);
         let out = Self::send_command(
@@ -161,6 +212,16 @@ impl<C: Cooler + 'static> CommanderPro<C> {
         Ok(rpm)
     }
 
+    /// Retrieves the current temperature from a specific sensor.
+    ///
+    /// # Arguments
+    /// * `sensor` - The index of the temperature sensor to query (0-indexed).
+    ///
+    /// # Panics
+    /// If `sensor` is out of bounds for the number of available sensors.
+    ///
+    /// # Returns
+    /// A `Result` containing the temperature as an `f32`, or an error string if the reading fails.
     pub fn get_temperature(&self, sensor: u8) -> Result<f32, String> {
         assert!(sensor < self.inner.borrow_mut().sensors.len() as u8);
 
@@ -174,6 +235,17 @@ impl<C: Cooler + 'static> CommanderPro<C> {
         Ok(temp)
     }
 
+    /// Sets the fan duty cycle (speed) for a specific fan.
+    ///
+    /// # Arguments
+    /// * `fan` - The index of the fan to control (0-indexed).
+    /// * `duty` - The desired fan duty cycle as a percentage (0-100).
+    ///
+    /// # Panics
+    /// If `fan` is out of bounds for the number of available fans.
+    ///
+    /// # Returns
+    /// A `Result` indicating success or an error string if the operation fails.
     fn set_fan_duty(&self, fan: u8, duty: u8) -> Result<(), String> {
         assert!(fan < self.inner.borrow_mut().fans.len() as u8);
         Self::send_command(
@@ -186,6 +258,7 @@ impl<C: Cooler + 'static> CommanderPro<C> {
     }
 }
 
+/// An implementation of the `Sensor` trait for a Commander Pro's temperature sensor and associated fans.
 pub struct CommanderSensor<C: Cooler> {
     commander: CommanderPro<C>,
     temp_sensor: u8,
@@ -193,10 +266,21 @@ pub struct CommanderSensor<C: Cooler> {
 }
 
 impl<C: Cooler + 'static> Sensor for CommanderSensor<C> {
+    /// Retrieves the temperature from the Commander Pro sensor this `CommanderSensor` is configured for.
+    ///
+    /// # Returns
+    /// A `Result` containing the temperature as an `f32`, or an error string if the reading fails.
     fn get_temperature(&mut self) -> Result<f32, String> {
         self.commander.get_temperature(self.temp_sensor)
     }
 
+    /// Sets the fan duty cycle for all fans associated with this `CommanderSensor`.
+    ///
+    /// # Arguments
+    /// * `duty` - The desired fan duty cycle as a percentage (0-100).
+    ///
+    /// # Returns
+    /// A `Result` indicating success or an error string if the operation fails for any fan.
     fn set_fan_duty(&mut self, duty: u8) -> Result<(), String> {
         self.fans
             .iter()
@@ -205,6 +289,10 @@ impl<C: Cooler + 'static> Sensor for CommanderSensor<C> {
             .map(|_| ())
     }
 
+    /// Retrieves a formatted status string for the Commander Pro's temperatures and fan speeds.
+    ///
+    /// # Returns
+    /// A `String` containing the status information.
     fn get_status(&mut self) -> String {
         format!(
             r#"CPU: {:.02} °C
@@ -231,6 +319,7 @@ Boot: {}"#,
     }
 }
 
+/// A mock implementation of a Commander Pro device for testing.
 pub struct MockCommanderDevice {
     response: Vec<u8>,
     temp: u16,
@@ -240,6 +329,12 @@ pub struct MockCommanderDevice {
 }
 
 impl MockCommanderDevice {
+    /// Creates a new `MockCommanderDevice` instance.
+    ///
+    /// # Arguments
+    /// * `temp` - Initial mock temperature in hundredths of a degree Celsius (e.g., 4000 for 40.00°C).
+    /// * `change_high` - Duty cycle threshold above which temperature decreases.
+    /// * `change_low` - Duty cycle threshold below which temperature increases.
     pub fn new(temp: u16, change_high: u8, change_low: u8) -> Self {
         Self {
             response: vec![],
