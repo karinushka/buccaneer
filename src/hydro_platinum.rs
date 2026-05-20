@@ -1,4 +1,5 @@
 use log::{debug, warn};
+use std::collections::HashMap;
 use std::iter::Cycle;
 use std::ops::RangeInclusive;
 use std::{cell::RefCell, rc::Rc};
@@ -51,6 +52,8 @@ struct InnerHydroPlatinum<C: Cooler> {
     temperature: u16,
     fan_duty: [u8; 3],
     fan_speed: [u16; 3],
+    temp_labels: HashMap<String, String>,
+    fan_labels: HashMap<String, String>,
 }
 
 /// Calculates the CRC8 checksum for a given slice of bytes using a specific polynomial.
@@ -129,7 +132,11 @@ impl<C: Cooler + 'static> HydroPlatinum<C> {
     ///
     /// # Returns
     /// A `Result` containing the initialized `HydroPlatinum` instance, or an error string if initialization fails.
-    pub fn new(cooler: C) -> Result<Self, String> {
+    pub fn new(
+        cooler: C,
+        temp_labels: HashMap<String, String>,
+        fan_labels: HashMap<String, String>,
+    ) -> Result<Self, String> {
         cooler.set_blocking_mode(false)?;
 
         Ok(HydroPlatinum {
@@ -139,6 +146,8 @@ impl<C: Cooler + 'static> HydroPlatinum<C> {
                 temperature: 0,
                 fan_duty: [0; 3],
                 fan_speed: [0; 3],
+                temp_labels,
+                fan_labels,
             })),
         })
     }
@@ -260,15 +269,25 @@ impl<C: Cooler + 'static> Sensor for HydroPlatinumSensor<C> {
     /// # Returns
     /// A `String` containing the status information.
     fn get_status(&mut self) -> String {
+        let inner = self.hydro.inner.borrow();
+        let temp_label = inner.temp_labels.get("temp").map(|s| s.as_str()).unwrap_or("Liquid");
+        let fan1_label = inner.fan_labels.get("fan1").map(|s| s.as_str()).unwrap_or("Top Fan");
+        let fan2_label = inner.fan_labels.get("fan2").map(|s| s.as_str()).unwrap_or("Bottom Fan");
+        let pump_label = inner.fan_labels.get("pump").map(|s| s.as_str()).unwrap_or("Pump");
+
         format!(
-            r#"Liquid: {:.02} °C
-Top Fan: {}
-Bottom Fan: {}
-Pump: {}"#,
-            self.hydro.inner.borrow().temperature as f32 / 100.0,
-            self.hydro.inner.borrow().fan_speed[0],
-            self.hydro.inner.borrow().fan_speed[1],
-            self.hydro.inner.borrow().fan_speed[2],
+            r#"{}: {:.02} °C
+{}: {}
+{}: {}
+{}: {}"#,
+            temp_label,
+            inner.temperature as f32 / 100.0,
+            fan1_label,
+            inner.fan_speed[0],
+            fan2_label,
+            inner.fan_speed[1],
+            pump_label,
+            inner.fan_speed[2],
         )
     }
 }
@@ -360,7 +379,7 @@ mod tests {
     fn test_get_temp() {
         let mut mock_device = MockHydroDevice::new(3050, 60, 40);
         mock_device.fans = [10, 20, 30];
-        let hydro = HydroPlatinum::new(mock_device).unwrap();
+        let hydro = HydroPlatinum::new(mock_device, std::collections::HashMap::new(), std::collections::HashMap::new()).unwrap();
 
         assert_eq!(hydro.get_temperature().unwrap(), 30.49);
         assert_eq!(hydro.get_fan_speed().unwrap(), vec![200, 400, 600]);
@@ -371,7 +390,7 @@ mod tests {
     fn test_set_temp() {
         let mut mock_device = MockHydroDevice::new(3050, 60, 40);
         mock_device.fans = [10, 20, 30];
-        let hydro = HydroPlatinum::new(mock_device).unwrap();
+        let hydro = HydroPlatinum::new(mock_device, std::collections::HashMap::new(), std::collections::HashMap::new()).unwrap();
         _ = hydro.set_fan_duty(50);
         _ = hydro.get_temperature();
 

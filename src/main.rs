@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     io::Result,
     time::{Duration, Instant},
 };
@@ -380,12 +381,12 @@ fn main() -> Result<()> {
 
     for dev_cfg in config.devices {
         match dev_cfg {
-            config::DeviceConfig::HydroPlatinum { name, target } => {
+            config::DeviceConfig::HydroPlatinum { name, target, temp_labels, fan_labels } => {
                 if mock_mode {
                     continue;
                 }
                 let target_val = target.unwrap_or(global_target);
-                match cooler::open_device(&name).and_then(HydroPlatinum::new) {
+                match cooler::open_device(&name).and_then(|dev| HydroPlatinum::new(dev, temp_labels, fan_labels)) {
                     Ok(platinum) => {
                         regulators.push(Regulator::new(target_val, platinum.get_sensor()));
                         initialized_any = true;
@@ -395,11 +396,11 @@ fn main() -> Result<()> {
                     }
                 }
             }
-            config::DeviceConfig::CommanderPro { name, regulators: reg_configs } => {
+            config::DeviceConfig::CommanderPro { name, regulators: reg_configs, temp_labels, fan_labels } => {
                 if mock_mode {
                     continue;
                 }
-                match cooler::open_device(&name).and_then(CommanderPro::new) {
+                match cooler::open_device(&name).and_then(|dev| CommanderPro::new(dev, temp_labels, fan_labels)) {
                     Ok(commander) => {
                         for reg_cfg in reg_configs {
                             let target_val = reg_cfg.target.unwrap_or(global_target);
@@ -413,10 +414,10 @@ fn main() -> Result<()> {
                     }
                 }
             }
-            config::DeviceConfig::MockHydro { name, temp, change_high, change_low, target } => {
+            config::DeviceConfig::MockHydro { name, temp, change_high, change_low, target, temp_labels, fan_labels } => {
                 let target_val = target.unwrap_or(global_target);
                 let mock_device = MockHydroDevice::new(temp, change_high, change_low);
-                match HydroPlatinum::new(mock_device) {
+                match HydroPlatinum::new(mock_device, temp_labels, fan_labels) {
                     Ok(platinum) => {
                         regulators.push(Regulator::new(target_val, platinum.get_sensor()));
                         initialized_any = true;
@@ -432,9 +433,11 @@ fn main() -> Result<()> {
                 change_high,
                 change_low,
                 regulators: reg_configs,
+                temp_labels,
+                fan_labels,
             } => {
                 let mock_device = MockCommanderDevice::new(temp, change_high, change_low);
-                match CommanderPro::new(mock_device) {
+                match CommanderPro::new(mock_device, temp_labels, fan_labels) {
                     Ok(commander) => {
                         for reg_cfg in reg_configs {
                             let target_val = reg_cfg.target.unwrap_or(global_target);
@@ -454,11 +457,11 @@ fn main() -> Result<()> {
     if mock_mode && !initialized_any {
         warn!("Mock mode active but no mock devices in config. Loading defaults.");
         let mock_hydro_device = MockHydroDevice::new(4000, 50, 30);
-        let hydro = HydroPlatinum::new(mock_hydro_device).unwrap();
+        let hydro = HydroPlatinum::new(mock_hydro_device, HashMap::new(), HashMap::new()).unwrap();
         regulators.push(Regulator::new(global_target, hydro.get_sensor()));
 
         let mock_commander_device = MockCommanderDevice::new(4000, 60, 40);
-        let commander = CommanderPro::new(mock_commander_device).unwrap();
+        let commander = CommanderPro::new(mock_commander_device, HashMap::new(), HashMap::new()).unwrap();
         regulators.push(Regulator::new(global_target, commander.get_sensor(1, vec![0, 1, 2])));
         initialized_any = true;
     }

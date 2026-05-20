@@ -98,6 +98,10 @@ type = "HydroPlatinum"
 name = "H115i Platinum"
 target = 38.0  # Custom target temperature for this AIO cooler (optional)
 
+# Custom labels for the AIO cooler components (optional)
+temp_labels = { temp = "Coolant" }
+fan_labels = { fan1 = "Rad Fan Left", fan2 = "Rad Fan Right", pump = "Coolant Pump" }
+
 [[devices]]
 type = "CommanderPro"
 name = "Commander PRO"
@@ -110,6 +114,11 @@ regulators = [
     { sensor = 1, fans = [3] } # Uses the global target of 42.0
 ]
 
+# Custom labels for the Commander Pro components (optional)
+# Note: keys must be strings representing the sensor/fan indices
+temp_labels = { "0" = "Radiator Temp", "1" = "GPU Exhaust" }
+fan_labels = { "0" = "Rad Pull 1", "1" = "Rad Pull 2", "2" = "Rad Pull 3", "3" = "Rear Exhaust" }
+
 # You can also define mock devices for dry-run testing/development
 [[devices]]
 type = "MockHydro"
@@ -118,6 +127,8 @@ temp = 3500         # Initial temperature in hundredths of °C (35.00°C)
 change_high = 50    # Duty cycle threshold above which temp decreases
 change_low = 30     # Duty cycle threshold below which temp increases
 target = 40.0
+temp_labels = { temp = "AIO Liquid" }
+fan_labels = { fan1 = "Radiator Left", fan2 = "Radiator Right", pump = "Coolant Pump" }
 ```
 
 

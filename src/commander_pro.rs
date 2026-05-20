@@ -1,7 +1,8 @@
 use log::debug;
+use std::collections::HashMap;
 use std::{cell::RefCell, rc::Rc};
 
-use crate::cooler::{Cooler, REPORT_LENGTH, Sensor};
+use crate::cooler::{Cooler, Sensor, REPORT_LENGTH};
 
 #[derive(Debug)]
 #[repr(u8)]
@@ -48,7 +49,7 @@ impl TryFrom<u8> for Command {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone, Copy)]
 pub enum FanMode {
     Off = 0,
     Dc = 1,
@@ -67,6 +68,8 @@ struct InnerCommanderPro<C: Cooler> {
     boot_loader: String,
     sensors: Vec<bool>,
     fans: Vec<FanMode>,
+    temp_labels: HashMap<u8, String>,
+    fan_labels: HashMap<u8, String>,
 }
 
 impl<C: Cooler + 'static> CommanderPro<C> {
@@ -110,7 +113,11 @@ impl<C: Cooler + 'static> CommanderPro<C> {
     ///
     /// # Returns
     /// A `Result` containing the initialized `CommanderPro` instance, or an error string if initialization fails.
-    pub fn new(mut cooler: C) -> Result<Self, String> {
+    pub fn new(
+        mut cooler: C,
+        temp_labels: HashMap<String, String>,
+        fan_labels: HashMap<String, String>,
+    ) -> Result<Self, String> {
         cooler.set_blocking_mode(false)?;
 
         let fw_version = Self::send_command(&mut cooler, Command::GetFirmware, None)?
@@ -145,6 +152,16 @@ impl<C: Cooler + 'static> CommanderPro<C> {
             })
             .collect::<Vec<_>>();
 
+        let parsed_temp_labels = temp_labels
+            .into_iter()
+            .filter_map(|(k, v)| k.parse::<u8>().ok().map(|k_u8| (k_u8, v)))
+            .collect::<HashMap<u8, String>>();
+
+        let parsed_fan_labels = fan_labels
+            .into_iter()
+            .filter_map(|(k, v)| k.parse::<u8>().ok().map(|k_u8| (k_u8, v)))
+            .collect::<HashMap<u8, String>>();
+
         Ok(CommanderPro {
             inner: Rc::new(RefCell::new(InnerCommanderPro {
                 cooler,
@@ -152,6 +169,8 @@ impl<C: Cooler + 'static> CommanderPro<C> {
                 boot_loader,
                 sensors,
                 fans,
+                temp_labels: parsed_temp_labels,
+                fan_labels: parsed_fan_labels,
             })),
         })
     }
@@ -297,28 +316,52 @@ impl<C: Cooler + 'static> Sensor for CommanderSensor<C> {
     /// # Returns
     /// A `String` containing the status information.
     fn get_status(&mut self) -> String {
-        format!(
-            r#"CPU: {:.02} °C
-GPU: {:.02} °C
-Bottom: {:.02} °C
-Top Fan 1: {}
-Top Fan 2: {}
-Top Fan 3: {}
-Back Fan: {}
-Bottom Fan: {}
-Fw: {}
-Boot: {}"#,
-            self.commander.get_temperature(1).unwrap_or_default(),
-            self.commander.get_temperature(2).unwrap_or_default(),
-            self.commander.get_temperature(3).unwrap_or_default(),
-            self.commander.get_fan_speed(0).unwrap_or_default(),
-            self.commander.get_fan_speed(1).unwrap_or_default(),
-            self.commander.get_fan_speed(2).unwrap_or_default(),
-            self.commander.get_fan_speed(3).unwrap_or_default(),
-            self.commander.get_fan_speed(4).unwrap_or_default(),
-            self.commander.inner.borrow().fw_version,
-            self.commander.inner.borrow().boot_loader,
-        )
+        let (active_sensors, active_fans, temp_labels, fan_labels, fw_version, boot_loader) = {
+            let inner = self.commander.inner.borrow();
+            (
+                inner.sensors.clone(),
+                inner.fans.clone(),
+                inner.temp_labels.clone(),
+                inner.fan_labels.clone(),
+                inner.fw_version.clone(),
+                inner.boot_loader.clone(),
+            )
+        };
+
+        let mut status_lines = Vec::new();
+
+        for (idx, &active) in active_sensors.iter().enumerate() {
+            if active {
+                let sensor_idx = idx as u8;
+                if let Ok(temp) = self.commander.get_temperature(sensor_idx) {
+                    let label = temp_labels.get(&sensor_idx).map(|s| s.as_str());
+                    status_lines.push(format!(
+                        "{}: {:.02} °C",
+                        label.unwrap_or(&format!("Temp {}", sensor_idx)),
+                        temp
+                    ));
+                }
+            }
+        }
+
+        for (idx, &mode) in active_fans.iter().enumerate() {
+            if mode != FanMode::Off {
+                let fan_idx = idx as u8;
+                if let Ok(speed) = self.commander.get_fan_speed(fan_idx) {
+                    let label = fan_labels.get(&fan_idx).map(|s| s.as_str());
+                    status_lines.push(format!(
+                        "{}: {}",
+                        label.unwrap_or(&format!("Fan {}", fan_idx)),
+                        speed
+                    ));
+                }
+            }
+        }
+
+        status_lines.push(format!("Fw: {}", fw_version));
+        status_lines.push(format!("Boot: {}", boot_loader));
+
+        status_lines.join("\n")
     }
 }
 
@@ -326,7 +369,7 @@ Boot: {}"#,
 pub struct MockCommanderDevice {
     response: Vec<u8>,
     temp: u16,
-    fans: [u16; 5],
+    fans: [u16; 6],
     change_high: u8,
     change_low: u8,
 }
@@ -342,7 +385,7 @@ impl MockCommanderDevice {
         Self {
             response: vec![],
             temp,
-            fans: [0u16; 5],
+            fans: [0u16; 6],
             change_high,
             change_low,
         }
@@ -407,7 +450,11 @@ mod tests {
 
     #[test]
     fn test_init() {
-        let commander = CommanderPro::new(MockCommanderDevice::new(4000, 60, 40));
+        let commander = CommanderPro::new(
+            MockCommanderDevice::new(4000, 60, 40),
+            std::collections::HashMap::new(),
+            std::collections::HashMap::new(),
+        );
         assert!(commander.is_ok());
 
         let commander = commander.unwrap();
@@ -438,7 +485,12 @@ mod tests {
 
     #[test]
     fn test_get_temp() {
-        let commander = CommanderPro::new(MockCommanderDevice::new(2580, 60, 40)).unwrap();
+        let commander = CommanderPro::new(
+            MockCommanderDevice::new(2580, 60, 40),
+            std::collections::HashMap::new(),
+            std::collections::HashMap::new(),
+        )
+        .unwrap();
         assert_eq!(commander.get_temperature(0).unwrap(), 25.8);
     }
 
@@ -446,14 +498,24 @@ mod tests {
     fn test_get_fan() {
         let mut cooler = MockCommanderDevice::new(4000, 60, 40);
         cooler.fans[1] = 50;
-        let commander = CommanderPro::new(cooler).unwrap();
+        let commander = CommanderPro::new(
+            cooler,
+            std::collections::HashMap::new(),
+            std::collections::HashMap::new(),
+        )
+        .unwrap();
         commander.set_fan_duty(1, 50).unwrap();
         assert_eq!(commander.get_fan_speed(1).unwrap(), 500);
     }
 
     #[test]
     fn test_set_fan() {
-        let commander = CommanderPro::new(MockCommanderDevice::new(4000, 60, 40)).unwrap();
+        let commander = CommanderPro::new(
+            MockCommanderDevice::new(4000, 60, 40),
+            std::collections::HashMap::new(),
+            std::collections::HashMap::new(),
+        )
+        .unwrap();
         assert!(commander.set_fan_duty(1, 20).is_ok());
     }
 }

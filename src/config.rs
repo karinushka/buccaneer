@@ -1,4 +1,5 @@
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -15,10 +16,18 @@ pub enum DeviceConfig {
     HydroPlatinum {
         name: String,
         target: Option<f32>,
+        #[serde(default)]
+        temp_labels: HashMap<String, String>,
+        #[serde(default)]
+        fan_labels: HashMap<String, String>,
     },
     CommanderPro {
         name: String,
         regulators: Vec<CommanderRegulatorConfig>,
+        #[serde(default)]
+        temp_labels: HashMap<String, String>,
+        #[serde(default)]
+        fan_labels: HashMap<String, String>,
     },
     MockHydro {
         name: String,
@@ -26,6 +35,10 @@ pub enum DeviceConfig {
         change_high: u8,
         change_low: u8,
         target: Option<f32>,
+        #[serde(default)]
+        temp_labels: HashMap<String, String>,
+        #[serde(default)]
+        fan_labels: HashMap<String, String>,
     },
     MockCommander {
         name: String,
@@ -33,6 +46,10 @@ pub enum DeviceConfig {
         change_high: u8,
         change_low: u8,
         regulators: Vec<CommanderRegulatorConfig>,
+        #[serde(default)]
+        temp_labels: HashMap<String, String>,
+        #[serde(default)]
+        fan_labels: HashMap<String, String>,
     },
 }
 
