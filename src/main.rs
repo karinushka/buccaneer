@@ -8,16 +8,10 @@ use std::{
 };
 
 use clap::{Arg, Command};
-use commander_core::{CommanderCore, MockCommanderCoreDevice};
-use commander_pro::{CommanderPro, MockCommanderDevice};
-
 use cooler::{CoolingDevice, FanDuty};
 use env_logger::Env;
-
-
-use hydro_platinum::{HydroPlatinum, MockHydroDevice};
 use log::{error, warn};
-use notify::{EventKind, RecursiveMode, Watcher};
+
 use ratatui::{
     DefaultTerminal, Frame,
     crossterm::event::{self, Event, KeyCode},
@@ -41,8 +35,9 @@ mod regulator;
 struct Regulator {
     name: String,
     device_name: String,
-    sensor_index: Option<u8>,
+    _sensor_index: Option<u8>,
     engine: crate::regulator::ThermalRegulator,
+
     temp_history: Vec<(f64, f64)>,
     fan_history: Vec<u64>,
     device: Arc<Mutex<dyn CoolingDevice>>,
@@ -82,7 +77,7 @@ impl Regulator {
         Self {
             name,
             device_name,
-            sensor_index,
+            _sensor_index: sensor_index,
             engine,
             temp_history: vec![],
             fan_history: vec![],
@@ -92,7 +87,29 @@ impl Regulator {
 
     }
 
+    /// Creates a new `Regulator` instance from a validated `RegulatorSpec`.
+    pub fn from_spec(
+        spec: &crate::config::RegulatorSpec,
+        device_name: String,
+        device: Arc<Mutex<dyn CoolingDevice>>,
+    ) -> Self {
+        let engine = crate::regulator::ThermalRegulator::new(spec.engine_config.clone())
+            .expect("Valid config from ConfigManager");
+        Self {
+            name: spec.loop_id.clone(),
+            device_name,
+            _sensor_index: spec.sensor_index,
+            engine,
+            temp_history: vec![],
+            fan_history: vec![],
+            device,
+            fan_labels: spec.fan_labels.clone(),
+        }
+    }
+
+
     /// Updates the regulator's state, calculates new fan duty, and records historical data.
+
     fn tick(&mut self, elapsed: Duration) {
         const MAX_SAMPLES: usize = 90;
 
@@ -153,9 +170,9 @@ struct AppState {
 /// Controls sent from TUI to the hardware controller backend.
 enum BackendCommand {
     SetTarget { regulator_idx: usize, target: f32 },
-    ReloadConfig(config::Config),
     Quit,
 }
+
 
 // --- Rendering Helpers (Frontend only) ---
 
@@ -309,14 +326,13 @@ fn format_prometheus_metrics(state: &AppState) -> String {
 
 fn backend_loop(
     mut regulators: Vec<Regulator>,
-    delta: u8,
+    initial_delta_secs: u8,
     command_rx: Receiver<BackendCommand>,
+    reload_rx: Receiver<crate::config::ConfigReloadEvent>,
     state_tx: Sender<AppState>,
     shared_state: Arc<RwLock<Option<AppState>>>,
-    cli_target_override: Option<f32>,
-    cli_delta_override: Option<u8>,
 ) {
-    let mut tick_rate = Duration::from_secs(cli_delta_override.unwrap_or(delta) as u64);
+    let mut tick_rate = Duration::from_secs(initial_delta_secs as u64);
     let mut last_tick = Instant::now();
 
     // Broadcast initial state snapshot immediately so TUI draws immediately
@@ -333,7 +349,6 @@ fn backend_loop(
                     device_name: r.device_name.clone(),
                     target: r.engine.target_temp(),
                     temp_history: r.temp_history.clone(),
-
                     fan_history: r.fan_history.clone(),
                     status_text,
                     all_temperatures: all_temps,
@@ -342,7 +357,6 @@ fn backend_loop(
             .collect(),
     };
 
-    
     // Write to shared state lock immediately
     {
         let mut lock = shared_state.write().unwrap();
@@ -352,7 +366,22 @@ fn backend_loop(
 
     loop {
         let mut state_changed = false;
-        // 1. Non-blocking check for incoming user commands from TUI or Config Watcher
+
+        while let Ok(event) = reload_rx.try_recv() {
+            log::info!("Applying validated config reload event");
+            tick_rate = event.tick_rate;
+            for update in &event.updated_setpoints {
+                if let Some(reg) = regulators.iter_mut().find(|r| r.name == update.loop_id) {
+                    reg.engine.set_target_temp(update.new_target_temp);
+                    if let Some(state_reg) = current_app_state.regulators.iter_mut().find(|r| r.name == update.loop_id) {
+                        state_reg.target = update.new_target_temp;
+                    }
+                    log::info!("Updated setpoint for {}: {:.2}°C", reg.name, update.new_target_temp);
+                }
+            }
+            state_changed = true;
+        }
+
         while let Ok(cmd) = command_rx.try_recv() {
             match cmd {
                 BackendCommand::SetTarget {
@@ -364,61 +393,12 @@ fn backend_loop(
                         current_app_state.regulators[regulator_idx].target = target;
                         state_changed = true;
                     }
-
-                }
-                BackendCommand::ReloadConfig(new_config) => {
-                    let delta_val = cli_delta_override.or(new_config.delta).unwrap_or(5);
-                    tick_rate = Duration::from_secs(delta_val as u64);
-                    
-                    let global_target = cli_target_override.or(new_config.target).unwrap_or(42.0);
-                    
-                    for (idx, regulator) in regulators.iter_mut().enumerate() {
-                        if let Some(device_cfg) = new_config.devices.iter().find(|d| match d {
-                            config::DeviceConfig::HydroPlatinum { name, .. } => name == &regulator.device_name,
-                            config::DeviceConfig::CommanderPro { name, .. } => name == &regulator.device_name,
-                            config::DeviceConfig::CommanderCore { name, .. } => name == &regulator.device_name,
-                            config::DeviceConfig::MockHydro { name, .. } => name == &regulator.device_name,
-                            config::DeviceConfig::MockCommander { name, .. } => name == &regulator.device_name,
-                            config::DeviceConfig::MockCommanderCore { name, .. } => name == &regulator.device_name,
-                        }) {
-                            let target_val = match device_cfg {
-                                config::DeviceConfig::HydroPlatinum { target, .. } => {
-                                    cli_target_override.or(*target).unwrap_or(global_target)
-                                }
-                                config::DeviceConfig::MockHydro { target, .. } => {
-                                    cli_target_override.or(*target).unwrap_or(global_target)
-                                }
-                                config::DeviceConfig::CommanderPro { regulators, .. } => {
-                                    let reg_cfg = regulators.iter().find(|r| Some(r.sensor) == regulator.sensor_index);
-                                    cli_target_override.or(reg_cfg.and_then(|r| r.target)).unwrap_or(global_target)
-                                }
-                                config::DeviceConfig::CommanderCore { regulators, .. } => {
-                                    let reg_cfg = regulators.iter().find(|r| Some(r.sensor) == regulator.sensor_index);
-                                    cli_target_override.or(reg_cfg.and_then(|r| r.target)).unwrap_or(global_target)
-                                }
-                                config::DeviceConfig::MockCommander { regulators, .. } => {
-                                    let reg_cfg = regulators.iter().find(|r| Some(r.sensor) == regulator.sensor_index);
-                                    cli_target_override.or(reg_cfg.and_then(|r| r.target)).unwrap_or(global_target)
-                                }
-                                config::DeviceConfig::MockCommanderCore { regulators, .. } => {
-                                    let reg_cfg = regulators.iter().find(|r| Some(r.sensor) == regulator.sensor_index);
-                                    cli_target_override.or(reg_cfg.and_then(|r| r.target)).unwrap_or(global_target)
-                                }
-                            };
-                            regulator.engine.set_target_temp(target_val);
-                            current_app_state.regulators[idx].target = target_val;
-                            log::info!("Reloaded target temperature for {}: {:.2}°C", regulator.name, target_val);
-
-                        }
-                    }
-                    state_changed = true;
                 }
                 BackendCommand::Quit => return,
             }
         }
 
         if state_changed {
-            // Broadcast updated state immediately (fast path, no hardware reads)
             {
                 let mut lock = shared_state.write().unwrap();
                 *lock = Some(current_app_state.clone());
@@ -428,7 +408,6 @@ fn backend_loop(
             }
         }
 
-        // 2. Periodic operational tick to read temperatures and set speeds
         if last_tick.elapsed() >= tick_rate {
             let elapsed = last_tick.elapsed();
             for regulator in &mut regulators {
@@ -436,7 +415,6 @@ fn backend_loop(
             }
             last_tick = Instant::now();
 
-            // 3. Broadcast updated state snapshot (slow path, reads hardware)
             current_app_state = AppState {
                 regulators: regulators
                     .iter_mut()
@@ -450,7 +428,6 @@ fn backend_loop(
                             device_name: r.device_name.clone(),
                             target: r.engine.target_temp(),
                             temp_history: r.temp_history.clone(),
-
                             fan_history: r.fan_history.clone(),
                             status_text,
                             all_temperatures: all_temps,
@@ -459,15 +436,12 @@ fn backend_loop(
                     .collect(),
             };
 
-
-            // Write to shared state lock for Prometheus server
             {
                 let mut lock = shared_state.write().unwrap();
                 *lock = Some(current_app_state.clone());
             }
 
             if state_tx.send(current_app_state.clone()).is_err() {
-                // Frontend disconnected, shutdown backend
                 return;
             }
         }
@@ -476,58 +450,8 @@ fn backend_loop(
     }
 }
 
-fn watch_config_thread(
-    config_path: String,
-    command_tx: Sender<BackendCommand>,
-) {
-    let path = std::path::Path::new(&config_path);
-    let parent_dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-    let filename = path.file_name().unwrap_or_default().to_os_string();
-
-    let (tx, rx) = std::sync::mpsc::channel();
-    
-    let mut watcher = match notify::recommended_watcher(tx) {
-        Ok(w) => w,
-        Err(err) => {
-            log::error!("Failed to create OS file watcher: {}", err);
-            return;
-        }
-    };
-
-    if let Err(err) = watcher.watch(parent_dir, RecursiveMode::NonRecursive) {
-        log::error!("Failed to start watching parent directory: {}", err);
-        return;
-    }
-
-    log::info!("OS File Watcher active on parent directory: {:?}", parent_dir);
-
-    for res in rx {
-        match res {
-            Ok(event) => {
-                let is_config_file = event.paths.iter().any(|p| p.file_name().unwrap_or_default() == filename);
-                
-                if is_config_file && matches!(event.kind, EventKind::Modify(_) | EventKind::Create(_)) {
-                    log::info!("Config file modified (detected via OS events). Reloading...");
-                    
-                    // Wait for the filesystem to completely flush the write to disk
-                    thread::sleep(Duration::from_millis(100));
-                    
-                    match config::Config::load_from_file(&config_path) {
-                        Ok(new_config) => {
-                            let _ = command_tx.send(BackendCommand::ReloadConfig(new_config));
-                        }
-                        Err(err) => {
-                            log::error!("Failed to reload config: {}", err);
-                        }
-                    }
-                }
-            }
-            Err(err) => log::error!("File watch error: {}", err),
-        }
-    }
-}
-
 fn frontend_loop(
+
     mut terminal: DefaultTerminal,
     state_rx: Receiver<AppState>,
     command_tx: Sender<BackendCommand>,
@@ -626,322 +550,38 @@ fn main() -> Result<()> {
 
     let config_path = matches.get_one::<String>("config").unwrap();
     let mock_mode = *matches.get_one::<bool>("mock").unwrap();
+    let cli_target = matches.get_one::<u8>("target").map(|t| *t as f32);
+    let cli_delta = matches.get_one::<u8>("delta").copied();
 
-    let config = match config::Config::load_from_file(config_path) {
-        Ok(cfg) => cfg,
+    let overrides = crate::config::CliOverrides {
+        target_temp: cli_target,
+        delta_secs: cli_delta,
+        mock_mode,
+    };
+
+    let (initial_config, reload_rx) = match crate::config::ConfigManager::load_and_watch(config_path, overrides) {
+        Ok(res) => res,
         Err(err) => {
             error!("Failed to load config: {}", err);
             return Err(std::io::Error::other(err));
         }
     };
 
-    let global_target = matches
-        .get_one::<u8>("target")
-        .map(|t| *t as f32)
-        .or(config.target)
-        .unwrap_or(42.0);
-
-    let delta = matches
-        .get_one::<u8>("delta")
-        .copied()
-        .or(config.delta)
-        .unwrap_or(5);
-
-    let cli_target_override = matches.get_one::<u8>("target").map(|t| *t as f32);
-    let cli_delta_override = matches.get_one::<u8>("delta").copied();
-
     let mut regulators = Vec::new();
-    let mut initialized_any = false;
-
-    for dev_cfg in config.devices {
-        match dev_cfg {
-            config::DeviceConfig::HydroPlatinum {
-                name,
-                target,
-                temp_labels,
-                fan_labels,
-            } => {
-                if mock_mode {
-                    continue;
-                }
-                let target_val = target.unwrap_or(global_target);
-                match cooler::open_device(&name)
-                    .and_then(|dev| HydroPlatinum::new(dev, temp_labels.clone(), fan_labels.clone()))
-                {
-                    Ok(platinum) => {
-                        let s_label = temp_labels.get("temp").cloned().unwrap_or_else(|| "Liquid".to_string());
-                        let f_labels = vec![
-                            fan_labels.get("fan1").cloned().unwrap_or_else(|| "Top Fan".to_string()),
-                            fan_labels.get("fan2").cloned().unwrap_or_else(|| "Bottom Fan".to_string()),
-                            fan_labels.get("pump").cloned().unwrap_or_else(|| "Pump".to_string()),
-                        ];
-                        let device: Arc<Mutex<dyn CoolingDevice>> = Arc::new(Mutex::new(platinum));
-                        regulators.push(Regulator::new(
-                            name.clone(),
-                            name.clone(),
-                            None,
-                            target_val,
-                            device,
-                            s_label,
-                            f_labels,
-                        ));
-                        initialized_any = true;
-                    }
-                    Err(err) => {
-                        error!("Failed to initialize Hydro Platinum '{}': {}", name, err);
-                    }
-                }
+    for loop_spec in initial_config.cooling_loops {
+        let device = match loop_spec.open_device() {
+            Ok(dev) => dev,
+            Err(err) => {
+                error!("Failed to open cooling device '{}': {}", loop_spec.device_name, err);
+                continue;
             }
-            config::DeviceConfig::CommanderPro {
-                name,
-                regulators: reg_configs,
-                temp_labels,
-                fan_labels,
-            } => {
-                if mock_mode {
-                    continue;
-                }
-                match cooler::open_device(&name)
-                    .and_then(|dev| CommanderPro::new(dev, temp_labels.clone(), fan_labels.clone()))
-                {
-                    Ok(commander) => {
-                        let device: Arc<Mutex<dyn CoolingDevice>> = Arc::new(Mutex::new(commander));
-                        for reg_cfg in reg_configs {
-                            let target_val = reg_cfg.target.unwrap_or(global_target);
-                            let s_label = temp_labels.get(&reg_cfg.sensor.to_string()).cloned().unwrap_or_else(|| format!("Temp {}", reg_cfg.sensor));
-                            let f_labels = reg_cfg.fans.iter().map(|f| fan_labels.get(&f.to_string()).cloned().unwrap_or_else(|| format!("Fan {}", f))).collect();
-                            regulators.push(Regulator::new(
-                                format!("{} [Sensor {}]", name, reg_cfg.sensor),
-                                name.clone(),
-                                Some(reg_cfg.sensor),
-                                target_val,
-                                device.clone(),
-                                s_label,
-                                f_labels,
-                            ));
-                        }
-                        initialized_any = true;
-                    }
-
-                    Err(err) => {
-                        error!("Failed to initialize Commander Pro '{}': {}", name, err);
-                    }
-                }
-            }
-            config::DeviceConfig::CommanderCore {
-                name,
-                has_pump,
-                regulators: reg_configs,
-                temp_labels,
-                fan_labels,
-            } => {
-                if mock_mode {
-                    continue;
-                }
-                let has_pump_val = has_pump.unwrap_or(false);
-                match cooler::open_device(&name)
-                    .and_then(|dev| CommanderCore::new(dev, &name, has_pump, temp_labels.clone(), fan_labels.clone()))
-                {
-                    Ok(commander) => {
-                        let device: Arc<Mutex<dyn CoolingDevice>> = Arc::new(Mutex::new(commander));
-                        for reg_cfg in reg_configs {
-                            let target_val = reg_cfg.target.unwrap_or(global_target);
-                            let s_label = temp_labels.get(&reg_cfg.sensor.to_string()).cloned().unwrap_or_else(|| {
-                                if has_pump_val && reg_cfg.sensor == 0 { "Water Temp".to_string() } else { format!("Temp {}", if has_pump_val { reg_cfg.sensor } else { reg_cfg.sensor + 1 }) }
-                            });
-                            let f_labels = reg_cfg.fans.iter().map(|f| {
-                                fan_labels.get(&f.to_string()).cloned().unwrap_or_else(|| {
-                                    if has_pump_val && *f == 0 { "Pump Speed".to_string() } else { format!("Fan {}", if has_pump_val { *f } else { *f + 1 }) }
-                                })
-                            }).collect();
-                            regulators.push(Regulator::new(
-                                format!("{} [Sensor {}]", name, reg_cfg.sensor),
-                                name.clone(),
-                                Some(reg_cfg.sensor),
-                                target_val,
-                                device.clone(),
-                                s_label,
-                                f_labels,
-                            ));
-                        }
-                        initialized_any = true;
-                    }
-
-                    Err(err) => {
-                        error!("Failed to initialize Commander Core '{}': {}", name, err);
-                    }
-                }
-            }
-            config::DeviceConfig::MockHydro {
-                name,
-                temp,
-                change_high,
-                change_low,
-                target,
-                temp_labels,
-                fan_labels,
-            } => {
-                let target_val = target.unwrap_or(global_target);
-                let mock_device = MockHydroDevice::new(temp, change_high, change_low);
-                match HydroPlatinum::new(mock_device, temp_labels.clone(), fan_labels.clone()) {
-                    Ok(platinum) => {
-                        let s_label = temp_labels.get("temp").cloned().unwrap_or_else(|| "Liquid".to_string());
-                        let f_labels = vec![
-                            fan_labels.get("fan1").cloned().unwrap_or_else(|| "Top Fan".to_string()),
-                            fan_labels.get("fan2").cloned().unwrap_or_else(|| "Bottom Fan".to_string()),
-                            fan_labels.get("pump").cloned().unwrap_or_else(|| "Pump".to_string()),
-                        ];
-                        let device: Arc<Mutex<dyn CoolingDevice>> = Arc::new(Mutex::new(platinum));
-                        regulators.push(Regulator::new(
-                            name.clone(),
-                            name.clone(),
-                            None,
-                            target_val,
-                            device,
-                            s_label,
-                            f_labels,
-                        ));
-                        initialized_any = true;
-                    }
-                    Err(err) => {
-                        error!("Failed to initialize Mock Hydro '{}': {}", name, err);
-                    }
-                }
-            }
-            config::DeviceConfig::MockCommander {
-                name,
-                temp,
-                change_high,
-                change_low,
-                regulators: reg_configs,
-                temp_labels,
-                fan_labels,
-            } => {
-                let mock_device = MockCommanderDevice::new(temp, change_high, change_low);
-                match CommanderPro::new(mock_device, temp_labels.clone(), fan_labels.clone()) {
-                    Ok(commander) => {
-                        let device: Arc<Mutex<dyn CoolingDevice>> = Arc::new(Mutex::new(commander));
-                        for reg_cfg in reg_configs {
-                            let target_val = reg_cfg.target.unwrap_or(global_target);
-                            let s_label = temp_labels.get(&reg_cfg.sensor.to_string()).cloned().unwrap_or_else(|| format!("Temp {}", reg_cfg.sensor));
-                            let f_labels = reg_cfg.fans.iter().map(|f| fan_labels.get(&f.to_string()).cloned().unwrap_or_else(|| format!("Fan {}", f))).collect();
-                            regulators.push(Regulator::new(
-                                format!("{} [Sensor {}]", name, reg_cfg.sensor),
-                                name.clone(),
-                                Some(reg_cfg.sensor),
-                                target_val,
-                                device.clone(),
-                                s_label,
-                                f_labels,
-                            ));
-                        }
-                        initialized_any = true;
-                    }
-
-                    Err(err) => {
-                        error!("Failed to initialize Mock Commander '{}': {}", name, err);
-                    }
-                }
-            }
-            config::DeviceConfig::MockCommanderCore {
-                name,
-                has_pump,
-                temp,
-                change_high,
-                change_low,
-                regulators: reg_configs,
-                temp_labels,
-                fan_labels,
-            } => {
-                let has_pump_val = has_pump.unwrap_or(false);
-                let mock_device = MockCommanderCoreDevice::new(temp, change_high, change_low);
-                match CommanderCore::new(mock_device, &name, has_pump, temp_labels.clone(), fan_labels.clone()) {
-                    Ok(commander) => {
-                        let device: Arc<Mutex<dyn CoolingDevice>> = Arc::new(Mutex::new(commander));
-                        for reg_cfg in reg_configs {
-                            let target_val = reg_cfg.target.unwrap_or(global_target);
-                            let s_label = temp_labels.get(&reg_cfg.sensor.to_string()).cloned().unwrap_or_else(|| {
-                                if has_pump_val && reg_cfg.sensor == 0 { "Water Temp".to_string() } else { format!("Temp {}", if has_pump_val { reg_cfg.sensor } else { reg_cfg.sensor + 1 }) }
-                            });
-                            let f_labels = reg_cfg.fans.iter().map(|f| {
-                                fan_labels.get(&f.to_string()).cloned().unwrap_or_else(|| {
-                                    if has_pump_val && *f == 0 { "Pump Speed".to_string() } else { format!("Fan {}", if has_pump_val { *f } else { *f + 1 }) }
-                                })
-                            }).collect();
-                            regulators.push(Regulator::new(
-                                format!("{} [Sensor {}]", name, reg_cfg.sensor),
-                                name.clone(),
-                                Some(reg_cfg.sensor),
-                                target_val,
-                                device.clone(),
-                                s_label,
-                                f_labels,
-                            ));
-                        }
-                        initialized_any = true;
-                    }
-
-                    Err(err) => {
-                        error!("Failed to initialize Mock Commander Core '{}': {}", name, err);
-                    }
-                }
-            }
+        };
+        for reg_spec in loop_spec.regulators {
+            regulators.push(Regulator::from_spec(&reg_spec, loop_spec.device_name.clone(), device.clone()));
         }
     }
 
-    if mock_mode && !initialized_any {
-        warn!("Mock mode active but no mock devices in config. Loading defaults.");
-        let mock_hydro_device = MockHydroDevice::new(4000, 50, 30);
-        let hydro = HydroPlatinum::new(mock_hydro_device, HashMap::new(), HashMap::new()).unwrap();
-        let hydro_dev: Arc<Mutex<dyn CoolingDevice>> = Arc::new(Mutex::new(hydro));
-        regulators.push(Regulator::new(
-            "Default Mock Hydro".to_string(),
-            "Default Mock Hydro".to_string(),
-            None,
-            global_target,
-            hydro_dev,
-            "Liquid".to_string(),
-            vec!["Top Fan".to_string(), "Bottom Fan".to_string(), "Pump".to_string()],
-        ));
-
-        let mock_commander_device = MockCommanderDevice::new(4000, 60, 40);
-        let commander =
-            CommanderPro::new(mock_commander_device, HashMap::new(), HashMap::new()).unwrap();
-        let cmdr_dev: Arc<Mutex<dyn CoolingDevice>> = Arc::new(Mutex::new(commander));
-        regulators.push(Regulator::new(
-            "Default Mock Commander [Sensor 1]".to_string(),
-            "Default Mock Commander".to_string(),
-            Some(1),
-            global_target,
-            cmdr_dev,
-            "Temp 1".to_string(),
-            vec!["Fan 0".to_string(), "Fan 1".to_string(), "Fan 2".to_string()],
-        ));
-
-        let mock_commander_core_device = MockCommanderCoreDevice::new(380, 60, 40);
-        let commander_core = CommanderCore::new(
-            mock_commander_core_device,
-            "Default Mock Commander Core XT",
-            Some(false),
-            HashMap::new(),
-            HashMap::new(),
-        )
-        .unwrap();
-        let core_dev: Arc<Mutex<dyn CoolingDevice>> = Arc::new(Mutex::new(commander_core));
-        regulators.push(Regulator::new(
-            "Default Mock Commander Core XT [Sensor 0]".to_string(),
-            "Default Mock Commander Core XT".to_string(),
-            Some(0),
-            global_target,
-            core_dev,
-            "Temp 1".to_string(),
-            vec!["Fan 1".to_string(), "Fan 2".to_string(), "Fan 3".to_string()],
-        ));
-        initialized_any = true;
-    }
-
-
-    if !initialized_any {
+    if regulators.is_empty() {
         error!("No devices could be initialized. Exiting.");
         return Err(std::io::Error::other("No devices initialized"));
     }
@@ -954,32 +594,25 @@ fn main() -> Result<()> {
     let shared_state = Arc::new(RwLock::new(None));
 
     // Spawn metrics server if enabled in config
-    if config.metrics.enabled {
+    if initial_config.metrics_enabled {
         let metrics_state = shared_state.clone();
-        let port = config.metrics.port;
+        let port = initial_config.metrics_port;
         thread::spawn(move || {
             run_metrics_server(port, metrics_state);
         });
     }
 
-    // Spawn config file watcher thread
-    let config_watcher_path = config_path.clone();
-    let watcher_command_tx = command_tx.clone();
-    thread::spawn(move || {
-        watch_config_thread(config_watcher_path, watcher_command_tx);
-    });
-
     // Spawn hardware controller backend thread
     let backend_state = shared_state.clone();
+    let initial_delta = initial_config.tick_rate.as_secs() as u8;
     thread::spawn(move || {
         backend_loop(
             regulators,
-            delta,
+            initial_delta,
             command_rx,
+            reload_rx,
             state_tx,
             backend_state,
-            cli_target_override,
-            cli_delta_override,
         );
     });
 
@@ -989,6 +622,7 @@ fn main() -> Result<()> {
     ratatui::restore();
     app_result
 }
+
 
 #[cfg(test)]
 mod tests {
