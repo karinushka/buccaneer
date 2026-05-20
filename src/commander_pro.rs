@@ -1,8 +1,9 @@
 use log::debug;
 use std::collections::HashMap;
-use std::{cell::RefCell, rc::Rc};
+use std::sync::{Arc, Mutex};
 
 use crate::cooler::{Cooler, Sensor, REPORT_LENGTH};
+use crate::error::{BuccaneerError, BuccaneerResult};
 
 #[derive(Debug)]
 #[repr(u8)]
@@ -12,29 +13,13 @@ enum Command {
 
     GetTempConfig = 0x10,
     GetTemp = 0x11,
-    // GetVolts = 0x12,
     GetFanModes = 0x20,
     GetFanRpm = 0x21,
     SetFanDuty = 0x23,
-    // SetFanProfile = 0x25,
-    // SetFanMode = 0x28,
-
-    // ResetLedChannel = 0x37,
-    // BeginLedEffect = 0x34,
-    // SetLedChannelState = 0x38,
-    // LedEffect = 0x35,
-    // LedCommit = 0x33,
 }
 
 impl TryFrom<u8> for Command {
-    type Error = String;
-    /// Tries to convert a `u8` value into a `Command` enum variant.
-    ///
-    /// # Arguments
-    /// * `value` - The `u8` byte representing the command.
-    ///
-    /// # Returns
-    /// A `Result` containing the `Command` variant, or an error string if the value is invalid.
+    type Error = BuccaneerError;
     fn try_from(value: u8) -> Result<Self, Self::Error> {
         Ok(match value {
             0x02 => Command::GetFirmware,
@@ -44,7 +29,7 @@ impl TryFrom<u8> for Command {
             0x20 => Command::GetFanModes,
             0x21 => Command::GetFanRpm,
             0x23 => Command::SetFanDuty,
-            _ => return Err("invalid value".to_string()),
+            _ => return Err(BuccaneerError::Protocol(format!("Invalid command byte: {:02x}", value))),
         })
     }
 }
@@ -58,7 +43,7 @@ pub enum FanMode {
 
 /// Represents a Corsair Commander Pro device.
 pub struct CommanderPro<C: Cooler> {
-    inner: Rc<RefCell<InnerCommanderPro<C>>>,
+    inner: Arc<Mutex<InnerCommanderPro<C>>>,
 }
 
 #[derive(Debug)]
@@ -74,19 +59,11 @@ struct InnerCommanderPro<C: Cooler> {
 
 impl<C: Cooler + 'static> CommanderPro<C> {
     /// Sends a command to the Commander Pro device and reads its response.
-    ///
-    /// # Arguments
-    /// * `cooler` - A mutable reference to the underlying `Cooler` device.
-    /// * `command` - The `Command` to send.
-    /// * `data` - Optional additional data bytes to include in the command packet.
-    ///
-    /// # Returns
-    /// A `Result` containing the response bytes, or an error string if the operation fails.
     fn send_command(
         cooler: &mut C,
         command: Command,
         data: Option<&[u8]>,
-    ) -> Result<Vec<u8>, String> {
+    ) -> BuccaneerResult<Vec<u8>> {
         cooler.clear_enqueued_reports()?;
 
         let mut buf = [0u8; REPORT_LENGTH + 1];
@@ -105,19 +82,12 @@ impl<C: Cooler + 'static> CommanderPro<C> {
         Ok(output)
     }
 
-    /// Creates a new `CommanderPro` instance, initializing it by reading firmware, bootloader,
-    /// sensor configurations, and fan modes from the device.
-    ///
-    /// # Arguments
-    /// * `cooler` - The underlying `Cooler` device to interact with.
-    ///
-    /// # Returns
-    /// A `Result` containing the initialized `CommanderPro` instance, or an error string if initialization fails.
+    /// Creates a new `CommanderPro` instance.
     pub fn new(
         mut cooler: C,
         temp_labels: HashMap<String, String>,
         fan_labels: HashMap<String, String>,
-    ) -> Result<Self, String> {
+    ) -> BuccaneerResult<Self> {
         cooler.set_blocking_mode(false)?;
 
         let fw_version = Self::send_command(&mut cooler, Command::GetFirmware, None)?
@@ -163,7 +133,7 @@ impl<C: Cooler + 'static> CommanderPro<C> {
             .collect::<HashMap<u8, String>>();
 
         Ok(CommanderPro {
-            inner: Rc::new(RefCell::new(InnerCommanderPro {
+            inner: Arc::new(Mutex::new(InnerCommanderPro {
                 cooler,
                 fw_version,
                 boot_loader,
@@ -175,108 +145,84 @@ impl<C: Cooler + 'static> CommanderPro<C> {
         })
     }
 
-    /// Returns the number of temperature sensors detected on the Commander Pro.
-    ///
-    /// # Returns
-    /// The number of available sensors.
     #[allow(dead_code)]
     pub fn sensors(&self) -> usize {
-        self.inner.borrow_mut().sensors.len()
+        self.inner.lock().unwrap().sensors.len()
     }
 
-    /// Returns the number of fan channels detected on the Commander Pro.
-    ///
-    /// # Returns
-    /// The number of available fan channels.
     #[allow(dead_code)]
     pub fn fans(&self) -> usize {
-        self.inner.borrow_mut().fans.len()
+        self.inner.lock().unwrap().fans.len()
     }
 
     /// Creates a `CommanderSensor` instance configured to read temperature from a specific sensor
     /// and control a specified set of fans.
-    ///
-    /// # Arguments
-    /// * `sensor` - The index of the temperature sensor to use (0-indexed).
-    /// * `fans` - A vector of fan indices to control.
-    ///
-    /// # Returns
-    /// A boxed `Sensor` trait object.
     pub fn get_sensor(&self, sensor: u8, fans: Vec<u8>) -> Box<dyn Sensor> {
         Box::new(CommanderSensor {
-            commander: CommanderPro {
-                inner: self.inner.clone(),
-            },
+            commander: self.clone(),
             temp_sensor: sensor,
             fans,
         })
     }
 
     /// Retrieves the current RPM (Revolutions Per Minute) of a specific fan.
-    ///
-    /// # Arguments
-    /// * `fan` - The index of the fan to query (0-indexed).
-    ///
-    /// # Panics
-    /// If `fan` is out of bounds for the number of available fans.
-    ///
-    /// # Returns
-    /// A `Result` containing the fan speed in RPM as a `u16`, or an error string if the reading fails.
-    pub fn get_fan_speed(&self, fan: u8) -> Result<u16, String> {
-        assert!(fan < self.inner.borrow_mut().fans.len() as u8);
-        let out = Self::send_command(
-            &mut self.inner.borrow_mut().cooler,
-            Command::GetFanRpm,
-            Some(&[fan]),
-        )?;
+    pub fn get_fan_speed(&self, fan: u8) -> BuccaneerResult<u16> {
+        let mut inner = self.inner.lock().unwrap();
+        let fans_len = inner.fans.len();
+        if fan >= fans_len as u8 {
+            return Err(BuccaneerError::IndexOutOfBounds {
+                name: "fan",
+                index: fan as usize,
+                len: fans_len,
+            });
+        }
+
+        let out = Self::send_command(&mut inner.cooler, Command::GetFanRpm, Some(&[fan]))?;
         let rpm = u16::from_be_bytes([out[1], out[2]]);
         debug!("fan: {fan} {rpm}");
         Ok(rpm)
     }
 
     /// Retrieves the current temperature from a specific sensor.
-    ///
-    /// # Arguments
-    /// * `sensor` - The index of the temperature sensor to query (0-indexed).
-    ///
-    /// # Panics
-    /// If `sensor` is out of bounds for the number of available sensors.
-    ///
-    /// # Returns
-    /// A `Result` containing the temperature as an `f32`, or an error string if the reading fails.
-    pub fn get_temperature(&self, sensor: u8) -> Result<f32, String> {
-        assert!(sensor < self.inner.borrow_mut().sensors.len() as u8);
+    pub fn get_temperature(&self, sensor: u8) -> BuccaneerResult<f32> {
+        let mut inner = self.inner.lock().unwrap();
+        let sensors_len = inner.sensors.len();
+        if sensor >= sensors_len as u8 {
+            return Err(BuccaneerError::IndexOutOfBounds {
+                name: "sensor",
+                index: sensor as usize,
+                len: sensors_len,
+            });
+        }
 
-        let out = Self::send_command(
-            &mut self.inner.borrow_mut().cooler,
-            Command::GetTemp,
-            Some(&[sensor]),
-        )?;
+        let out = Self::send_command(&mut inner.cooler, Command::GetTemp, Some(&[sensor]))?;
         let temp = u16::from_be_bytes([out[1], out[2]]) as f32 / 100.0;
         debug!("temp: sensor {sensor} temperature {temp:.02}");
         Ok(temp)
     }
 
     /// Sets the fan duty cycle (speed) for a specific fan.
-    ///
-    /// # Arguments
-    /// * `fan` - The index of the fan to control (0-indexed).
-    /// * `duty` - The desired fan duty cycle as a percentage (0-100).
-    ///
-    /// # Panics
-    /// If `fan` is out of bounds for the number of available fans.
-    ///
-    /// # Returns
-    /// A `Result` indicating success or an error string if the operation fails.
-    fn set_fan_duty(&self, fan: u8, duty: u8) -> Result<(), String> {
-        assert!(fan < self.inner.borrow_mut().fans.len() as u8);
-        Self::send_command(
-            &mut self.inner.borrow_mut().cooler,
-            Command::SetFanDuty,
-            Some(&[fan, duty]),
-        )?;
+    fn set_fan_duty(&self, fan: u8, duty: u8) -> BuccaneerResult<()> {
+        let mut inner = self.inner.lock().unwrap();
+        let fans_len = inner.fans.len();
+        if fan >= fans_len as u8 {
+            return Err(BuccaneerError::IndexOutOfBounds {
+                name: "fan",
+                index: fan as usize,
+                len: fans_len,
+            });
+        }
+
+        Self::send_command(&mut inner.cooler, Command::SetFanDuty, Some(&[fan, duty]))?;
         debug!("set fan: {fan} {duty}");
         Ok(())
+    }
+}
+
+// Clone is safe and cheap for CommanderPro since it only copies the Arc pointer.
+impl<C: Cooler> Clone for CommanderPro<C> {
+    fn clone(&self) -> Self {
+        CommanderPro { inner: self.inner.clone() }
     }
 }
 
@@ -289,35 +235,23 @@ pub struct CommanderSensor<C: Cooler> {
 
 impl<C: Cooler + 'static> Sensor for CommanderSensor<C> {
     /// Retrieves the temperature from the Commander Pro sensor this `CommanderSensor` is configured for.
-    ///
-    /// # Returns
-    /// A `Result` containing the temperature as an `f32`, or an error string if the reading fails.
-    fn get_temperature(&mut self) -> Result<f32, String> {
+    fn get_temperature(&mut self) -> BuccaneerResult<f32> {
         self.commander.get_temperature(self.temp_sensor)
     }
 
     /// Sets the fan duty cycle for all fans associated with this `CommanderSensor`.
-    ///
-    /// # Arguments
-    /// * `duty` - The desired fan duty cycle as a percentage (0-100).
-    ///
-    /// # Returns
-    /// A `Result` indicating success or an error string if the operation fails for any fan.
-    fn set_fan_duty(&mut self, duty: u8) -> Result<(), String> {
+    fn set_fan_duty(&mut self, duty: u8) -> BuccaneerResult<()> {
         self.fans
             .iter()
             .map(|fan| self.commander.set_fan_duty(*fan, duty))
-            .collect::<Result<Vec<_>, String>>()
+            .collect::<Result<Vec<_>, _>>()
             .map(|_| ())
     }
 
     /// Retrieves a formatted status string for the Commander Pro's temperatures and fan speeds.
-    ///
-    /// # Returns
-    /// A `String` containing the status information.
     fn get_status(&mut self) -> String {
         let (active_sensors, active_fans, temp_labels, fan_labels, fw_version, boot_loader) = {
-            let inner = self.commander.inner.borrow();
+            let inner = self.commander.inner.lock().unwrap();
             (
                 inner.sensors.clone(),
                 inner.fans.clone(),
@@ -375,12 +309,6 @@ pub struct MockCommanderDevice {
 }
 
 impl MockCommanderDevice {
-    /// Creates a new `MockCommanderDevice` instance.
-    ///
-    /// # Arguments
-    /// * `temp` - Initial mock temperature in hundredths of a degree Celsius (e.g., 4000 for 40.00°C).
-    /// * `change_high` - Duty cycle threshold above which temperature decreases.
-    /// * `change_low` - Duty cycle threshold below which temperature increases.
     pub fn new(temp: u16, change_high: u8, change_low: u8) -> Self {
         Self {
             response: vec![],
@@ -393,18 +321,18 @@ impl MockCommanderDevice {
 }
 
 impl Cooler for MockCommanderDevice {
-    fn set_blocking_mode(&self, _: bool) -> Result<(), String> {
+    fn set_blocking_mode(&self, _: bool) -> BuccaneerResult<()> {
         Ok(())
     }
 
-    fn read(&mut self, buf: &mut [u8]) -> Result<usize, String> {
+    fn read(&mut self, buf: &mut [u8]) -> BuccaneerResult<usize> {
         buf[0..self.response.len()].copy_from_slice(&self.response);
         let len = self.response.len();
         self.response.clear();
         Ok(len)
     }
 
-    fn write(&mut self, data: &[u8]) -> Result<(), String> {
+    fn write(&mut self, data: &[u8]) -> BuccaneerResult<()> {
         self.response = match Command::try_from(data[1])? {
             Command::GetFirmware => vec![0, 1, 2, 3],
             Command::GetBootloader => vec![0, 3, 4],
@@ -413,7 +341,13 @@ impl Cooler for MockCommanderDevice {
 
             Command::GetFanRpm => {
                 let fan = data[2] as usize;
-                assert!(fan < self.fans.len());
+                if fan >= self.fans.len() {
+                    return Err(BuccaneerError::IndexOutOfBounds {
+                        name: "fan",
+                        index: fan,
+                        len: self.fans.len(),
+                    });
+                }
                 let mut buf = vec![0u8; REPORT_LENGTH];
                 buf[1..3].copy_from_slice(&self.fans[fan].to_be_bytes());
                 buf
@@ -427,7 +361,16 @@ impl Cooler for MockCommanderDevice {
                 const MAX_FAN_SPEED: u16 = 1000;
                 let fan = data[2] as usize;
                 let duty = data[3];
-                assert!(duty <= 100);
+                if duty > 100 {
+                    return Err(BuccaneerError::Protocol(format!("Invalid duty cycle: {}", duty)));
+                }
+                if fan >= self.fans.len() {
+                    return Err(BuccaneerError::IndexOutOfBounds {
+                        name: "fan",
+                        index: fan,
+                        len: self.fans.len(),
+                    });
+                }
                 self.fans[fan] = duty as u16 * (MAX_FAN_SPEED / 100);
 
                 if duty > self.change_high {
@@ -458,20 +401,12 @@ mod tests {
         assert!(commander.is_ok());
 
         let commander = commander.unwrap();
+        let inner = commander.inner.lock().unwrap();
+        assert_eq!(inner.fw_version, String::from("1.2.3"));
+        assert_eq!(inner.boot_loader, String::from("3.4"));
+        assert_eq!(inner.sensors, vec![true, true, true, true]);
         assert_eq!(
-            commander.inner.borrow_mut().fw_version,
-            String::from("1.2.3")
-        );
-        assert_eq!(
-            commander.inner.borrow_mut().boot_loader,
-            String::from("3.4")
-        );
-        assert_eq!(
-            commander.inner.borrow_mut().sensors,
-            vec![true, true, true, true]
-        );
-        assert_eq!(
-            commander.inner.borrow_mut().fans,
+            inner.fans,
             vec![
                 FanMode::Pwm,
                 FanMode::Pwm,

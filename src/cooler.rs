@@ -1,3 +1,4 @@
+use crate::error::{BuccaneerError, BuccaneerResult};
 use hidapi::{HidApi, HidDevice};
 use log::{debug, error};
 use std::thread;
@@ -14,7 +15,7 @@ pub trait Cooler {
     ///
     /// # Returns
     /// A `Result` indicating success or an error string if the operation fails.
-    fn set_blocking_mode(&self, blocking: bool) -> Result<(), String>;
+    fn set_blocking_mode(&self, blocking: bool) -> BuccaneerResult<()>;
 
     /// Reads data from the cooling device into the provided buffer.
     ///
@@ -23,7 +24,7 @@ pub trait Cooler {
     ///
     /// # Returns
     /// A `Result` containing the number of bytes read, or an error string if the read operation fails.
-    fn read(&mut self, buf: &mut [u8]) -> Result<usize, String>;
+    fn read(&mut self, buf: &mut [u8]) -> BuccaneerResult<usize>;
 
     /// Writes data from the provided slice to the cooling device.
     ///
@@ -32,13 +33,13 @@ pub trait Cooler {
     ///
     /// # Returns
     /// A `Result` indicating success or an error string if the write operation fails.
-    fn write(&mut self, data: &[u8]) -> Result<(), String>;
+    fn write(&mut self, data: &[u8]) -> BuccaneerResult<()>;
 
     /// Clears any enqueued reports from the device's buffer by repeatedly reading until no more data is available.
     ///
     /// # Returns
     /// A `Result` indicating success or an error string if a read operation fails.
-    fn clear_enqueued_reports(&mut self) -> Result<(), String> {
+    fn clear_enqueued_reports(&mut self) -> BuccaneerResult<()> {
         let mut buf = [0u8; REPORT_LENGTH + 1];
         while 0 != self.read(&mut buf[..])? {
             debug!("Flushing reports...");
@@ -48,15 +49,16 @@ pub trait Cooler {
 }
 
 impl Cooler for HidDevice {
-    fn set_blocking_mode(&self, blocking: bool) -> Result<(), String> {
-        HidDevice::set_blocking_mode(self, blocking).map_err(|err| format!("Blocking mode: {err}"))
+    fn set_blocking_mode(&self, blocking: bool) -> BuccaneerResult<()> {
+        HidDevice::set_blocking_mode(self, blocking)?;
+        Ok(())
     }
-    fn read(&mut self, buf: &mut [u8]) -> Result<usize, String> {
-        HidDevice::read(self, buf).map_err(|err| format!("Error reading: {err}"))
+    fn read(&mut self, buf: &mut [u8]) -> BuccaneerResult<usize> {
+        let read_bytes = HidDevice::read(self, buf)?;
+        Ok(read_bytes)
     }
-    fn write(&mut self, data: &[u8]) -> Result<(), String> {
-        let written =
-            HidDevice::write(self, data).map_err(|err| format!("Error writing: {err}"))?;
+    fn write(&mut self, data: &[u8]) -> BuccaneerResult<()> {
+        let written = HidDevice::write(self, data)?;
 
         if written < data.len() {
             error!("short write! {written}");
@@ -74,7 +76,7 @@ pub trait Sensor {
     ///
     /// # Returns
     /// A `Result` containing the temperature as an `f32`, or an error string if the reading fails.
-    fn get_temperature(&mut self) -> Result<f32, String>;
+    fn get_temperature(&mut self) -> BuccaneerResult<f32>;
 
     /// Sets the fan duty cycle (speed) for the associated fans.
     ///
@@ -83,7 +85,7 @@ pub trait Sensor {
     ///
     /// # Returns
     /// A `Result` indicating success or an error string if the operation fails.
-    fn set_fan_duty(&mut self, duty: u8) -> Result<(), String>;
+    fn set_fan_duty(&mut self, duty: u8) -> BuccaneerResult<()>;
 
     /// Retrieves a formatted status string for the sensor and its associated components (e.g., temperatures, fan speeds).
     ///
@@ -101,8 +103,8 @@ pub trait Sensor {
 ///
 /// # Returns
 /// A `Result` containing the opened `HidDevice` instance, or an error string if the device cannot be found or opened.
-pub fn open_device(name: &str) -> Result<HidDevice, String> {
-    let api = HidApi::new().unwrap();
+pub fn open_device(name: &str) -> BuccaneerResult<HidDevice> {
+    let api = HidApi::new()?;
     for device_info in api.device_list() {
         if device_info.product_string().unwrap_or_default().eq(name) {
             debug!(
@@ -112,12 +114,11 @@ pub fn open_device(name: &str) -> Result<HidDevice, String> {
                 device_info.product_string().unwrap_or("N/A"),
                 device_info.path()
             );
-            return api
-                .open(device_info.vendor_id(), device_info.product_id())
-                .map_err(|err| format!("Error opening device '{name}': {err}"));
+            let device = api.open(device_info.vendor_id(), device_info.product_id())?;
+            return Ok(device);
         }
     }
-    Err(format!("Unable to find device '{name}'"))
+    Err(BuccaneerError::DeviceNotFound(name.to_string()))
 }
 
 /// A mock implementation of the `Cooler` trait for testing purposes.
@@ -154,18 +155,18 @@ impl MockCooler {
 }
 
 impl Cooler for MockCooler {
-    fn set_blocking_mode(&self, _: bool) -> Result<(), String> {
+    fn set_blocking_mode(&self, _: bool) -> BuccaneerResult<()> {
         Ok(())
     }
 
-    fn read(&mut self, buf: &mut [u8]) -> Result<usize, String> {
+    fn read(&mut self, buf: &mut [u8]) -> BuccaneerResult<usize> {
         buf[0..self.response.len()].copy_from_slice(&self.response);
         let len = self.response.len();
         self.response.clear();
         Ok(len)
     }
 
-    fn write(&mut self, data: &[u8]) -> Result<(), String> {
+    fn write(&mut self, data: &[u8]) -> BuccaneerResult<()> {
         self.request = Vec::from(data);
         if let Some((_, resp)) = self
             .answers
@@ -175,7 +176,7 @@ impl Cooler for MockCooler {
             self.response = resp.clone();
             Ok(())
         } else {
-            Err(format!("unknown command: {:?}", data[1]))
+            Err(BuccaneerError::Protocol(format!("unknown command: {:?}", data[1])))
         }
     }
 }

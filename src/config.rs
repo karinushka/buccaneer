@@ -1,3 +1,4 @@
+use crate::error::{BuccaneerError, BuccaneerResult};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fs;
@@ -61,10 +62,10 @@ pub struct CommanderRegulatorConfig {
 }
 
 impl Config {
-    pub fn load_from_file<P: AsRef<Path>>(path: P) -> Result<Self, String> {
-        let content = fs::read_to_string(path)
-            .map_err(|e| format!("Failed to read config file: {}", e))?;
-        toml::from_str(&content)
-            .map_err(|e| format!("Failed to parse TOML config: {}", e))
+    pub fn load_from_file<P: AsRef<Path>>(path: P) -> BuccaneerResult<Self> {
+        let content = fs::read_to_string(path)?;
+        let parsed = toml::from_str(&content)
+            .map_err(|e| BuccaneerError::Config(format!("Failed to parse TOML config: {}", e)))?;
+        Ok(parsed)
     }
 }
