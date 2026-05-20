@@ -54,6 +54,16 @@ pub enum DeviceConfig {
         #[serde(default)]
         fan_labels: HashMap<String, String>,
     },
+    CommanderCore {
+        name: String,
+        #[serde(default)]
+        has_pump: Option<bool>,
+        regulators: Vec<CommanderRegulatorConfig>,
+        #[serde(default)]
+        temp_labels: HashMap<String, String>,
+        #[serde(default)]
+        fan_labels: HashMap<String, String>,
+    },
     MockHydro {
         name: String,
         temp: u16,
@@ -67,6 +77,19 @@ pub enum DeviceConfig {
     },
     MockCommander {
         name: String,
+        temp: u16,
+        change_high: u8,
+        change_low: u8,
+        regulators: Vec<CommanderRegulatorConfig>,
+        #[serde(default)]
+        temp_labels: HashMap<String, String>,
+        #[serde(default)]
+        fan_labels: HashMap<String, String>,
+    },
+    MockCommanderCore {
+        name: String,
+        #[serde(default)]
+        has_pump: Option<bool>,
         temp: u16,
         change_high: u8,
         change_low: u8,

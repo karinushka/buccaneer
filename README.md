@@ -1,11 +1,12 @@
 # Buccaneer Fan Controller
 
-This project provides a command-line application written in Rust for controlling Corsair Hydro Platinum and Commander Pro fan controllers. It implements a PID (Proportional-Integral-Derivative) controller to automatically regulate fan speeds based on a chosen target temperature, aiming to maintain optimal thermal performance for your system.
+This project provides a command-line application written in Rust for controlling Corsair Hydro Platinum, Commander Pro, and Commander Core (including Commander Core XT and Commander ST) fan controllers. It implements a PID (Proportional-Integral-Derivative) controller to automatically regulate fan speeds based on a chosen target temperature, aiming to maintain optimal thermal performance for your system.
 
 ## Features
 
 - **PID-based Temperature Regulation**: Dynamically adjusts fan duty cycles to maintain a user-defined target temperature.
-- **Corsair Device Support**: Compatible with Corsair Hydro Platinum AIO coolers and Commander Pro fan controllers.
+- **Corsair Device Support**: Compatible with Corsair Hydro Platinum AIO coolers, Commander Pro, and Commander Core / Core XT / ST fan controllers.
+
 - **Real-time Monitoring (TUI)**: Displays live temperature graphs, fan speeds, and device status through a text-based user interface (TUI).
 - **Configurable Parameters**: Allows setting target temperature and control loop delta (tick rate) via command-line arguments.
 - **Mock Device Mode**: Includes mock implementations for development and testing without physical hardware.
@@ -16,6 +17,8 @@ This project provides a command-line application written in Rust for controlling
 
 - Corsair Hydro Platinum series AIO Coolers
 - Corsair Commander Pro fan controllers
+- Corsair Commander Core / Commander Core XT / Commander ST fan controllers
+
 
 ## How It Works
 
@@ -119,7 +122,20 @@ regulators = [
 temp_labels = { "0" = "Radiator Temp", "1" = "GPU Exhaust" }
 fan_labels = { "0" = "Rad Pull 1", "1" = "Rad Pull 2", "2" = "Rad Pull 3", "3" = "Rear Exhaust" }
 
+[[devices]]
+type = "CommanderCore"
+name = "iCUE Commander CORE XT"
+# Optional: explicitly specify whether device has an integrated pump (defaults to auto-detect from name)
+has_pump = false
+regulators = [
+    { sensor = 0, fans = [0, 1, 2], target = 38.0 },
+    { sensor = 1, fans = [3, 4, 5] }
+]
+temp_labels = { "0" = "Front Intake Temp", "1" = "Top Exhaust Temp" }
+fan_labels = { "0" = "Front 1", "1" = "Front 2", "2" = "Front 3", "3" = "Top 1", "4" = "Top 2", "5" = "Rear" }
+
 # You can also define mock devices for dry-run testing/development
+
 [[devices]]
 type = "MockHydro"
 name = "Mock Hydro Platinum"
@@ -145,6 +161,8 @@ fan_labels = { fan1 = "Radiator Left", fan2 = "Radiator Right", pump = "Coolant 
 - **`src/cooler.rs`**: Defines the core traits (`Cooler` and `Sensor`) for abstracting cooling device interactions. It also contains the `open_device` function for discovering HID devices and a `MockCooler` for testing.
 - **`src/hydro_platinum.rs`**: Implements the `Cooler` and `Sensor` traits for Corsair Hydro Platinum devices, handling their specific communication protocols and commands. It also includes a `MockHydroDevice`.
 - **`src/commander_pro.rs`**: Implements the `Cooler` and `Sensor` traits for Corsair Commander Pro devices, managing their unique commands and responses. It includes a `MockCommanderDevice` for testing.
+- **`src/commander_core.rs`**: Implements the `Cooler` and `Sensor` traits for Corsair Commander Core, Commander Core XT, and Commander ST devices, handling multi-packet endpoint reads/writes and caching. It includes a `MockCommanderCoreDevice` for testing.
+
 
 ## Dependencies
 

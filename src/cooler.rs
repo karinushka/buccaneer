@@ -6,6 +6,8 @@ use std::thread;
 use std::time::Duration;
 
 pub const REPORT_LENGTH: usize = 64; // The standard report length for HID devices.
+pub const REPORT_MAX_LENGTH: usize = 128; // Max report length across supported devices (e.g. Commander Core uses 96 bytes).
+
 
 /// A trait defining the basic interface for interacting with a cooling device.
 pub trait Cooler: Send {
@@ -41,7 +43,7 @@ pub trait Cooler: Send {
     /// # Returns
     /// A `Result` indicating success or an error string if a read operation fails.
     fn clear_enqueued_reports(&mut self) -> BuccaneerResult<()> {
-        let mut buf = [0u8; REPORT_LENGTH + 1];
+        let mut buf = [0u8; REPORT_MAX_LENGTH];
         while 0 != self.read(&mut buf[..])? {
             debug!("Flushing reports...");
         }

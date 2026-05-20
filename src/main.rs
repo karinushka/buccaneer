@@ -8,7 +8,9 @@ use std::{
 };
 
 use clap::{Arg, Command};
+use commander_core::{CommanderCore, MockCommanderCoreDevice};
 use commander_pro::{CommanderPro, MockCommanderDevice};
+
 use cooler::Sensor;
 use env_logger::Env;
 use hydro_platinum::{HydroPlatinum, MockHydroDevice};
@@ -23,8 +25,10 @@ use ratatui::{
     widgets::{Axis, Block, BorderType, Chart, Dataset, Paragraph, Sparkline},
 };
 
+mod commander_core;
 mod commander_pro;
 mod config;
+
 mod cooler;
 mod error;
 mod hydro_platinum;
@@ -406,8 +410,10 @@ fn backend_loop(
                         if let Some(device_cfg) = new_config.devices.iter().find(|d| match d {
                             config::DeviceConfig::HydroPlatinum { name, .. } => name == &regulator.device_name,
                             config::DeviceConfig::CommanderPro { name, .. } => name == &regulator.device_name,
+                            config::DeviceConfig::CommanderCore { name, .. } => name == &regulator.device_name,
                             config::DeviceConfig::MockHydro { name, .. } => name == &regulator.device_name,
                             config::DeviceConfig::MockCommander { name, .. } => name == &regulator.device_name,
+                            config::DeviceConfig::MockCommanderCore { name, .. } => name == &regulator.device_name,
                         }) {
                             let target_val = match device_cfg {
                                 config::DeviceConfig::HydroPlatinum { target, .. } => {
@@ -420,7 +426,15 @@ fn backend_loop(
                                     let reg_cfg = regulators.iter().find(|r| Some(r.sensor) == regulator.sensor_index);
                                     cli_target_override.or(reg_cfg.and_then(|r| r.target)).unwrap_or(global_target)
                                 }
+                                config::DeviceConfig::CommanderCore { regulators, .. } => {
+                                    let reg_cfg = regulators.iter().find(|r| Some(r.sensor) == regulator.sensor_index);
+                                    cli_target_override.or(reg_cfg.and_then(|r| r.target)).unwrap_or(global_target)
+                                }
                                 config::DeviceConfig::MockCommander { regulators, .. } => {
+                                    let reg_cfg = regulators.iter().find(|r| Some(r.sensor) == regulator.sensor_index);
+                                    cli_target_override.or(reg_cfg.and_then(|r| r.target)).unwrap_or(global_target)
+                                }
+                                config::DeviceConfig::MockCommanderCore { regulators, .. } => {
                                     let reg_cfg = regulators.iter().find(|r| Some(r.sensor) == regulator.sensor_index);
                                     cli_target_override.or(reg_cfg.and_then(|r| r.target)).unwrap_or(global_target)
                                 }
@@ -729,6 +743,38 @@ fn main() -> Result<()> {
                     }
                 }
             }
+            config::DeviceConfig::CommanderCore {
+                name,
+                has_pump,
+                regulators: reg_configs,
+                temp_labels,
+                fan_labels,
+            } => {
+                if mock_mode {
+                    continue;
+                }
+                match cooler::open_device(&name)
+                    .and_then(|dev| CommanderCore::new(dev, &name, has_pump, temp_labels, fan_labels))
+                {
+                    Ok(commander) => {
+                        for reg_cfg in reg_configs {
+                            let target_val = reg_cfg.target.unwrap_or(global_target);
+                            let sensor = commander.get_sensor(reg_cfg.sensor, reg_cfg.fans);
+                            regulators.push(Regulator::new(
+                                format!("{} [Sensor {}]", name, reg_cfg.sensor),
+                                name.clone(),
+                                Some(reg_cfg.sensor),
+                                target_val,
+                                sensor,
+                            ));
+                        }
+                        initialized_any = true;
+                    }
+                    Err(err) => {
+                        error!("Failed to initialize Commander Core '{}': {}", name, err);
+                    }
+                }
+            }
             config::DeviceConfig::MockHydro {
                 name,
                 temp,
@@ -786,6 +832,37 @@ fn main() -> Result<()> {
                     }
                 }
             }
+            config::DeviceConfig::MockCommanderCore {
+                name,
+                has_pump,
+                temp,
+                change_high,
+                change_low,
+                regulators: reg_configs,
+                temp_labels,
+                fan_labels,
+            } => {
+                let mock_device = MockCommanderCoreDevice::new(temp, change_high, change_low);
+                match CommanderCore::new(mock_device, &name, has_pump, temp_labels, fan_labels) {
+                    Ok(commander) => {
+                        for reg_cfg in reg_configs {
+                            let target_val = reg_cfg.target.unwrap_or(global_target);
+                            let sensor = commander.get_sensor(reg_cfg.sensor, reg_cfg.fans);
+                            regulators.push(Regulator::new(
+                                format!("{} [Sensor {}]", name, reg_cfg.sensor),
+                                name.clone(),
+                                Some(reg_cfg.sensor),
+                                target_val,
+                                sensor,
+                            ));
+                        }
+                        initialized_any = true;
+                    }
+                    Err(err) => {
+                        error!("Failed to initialize Mock Commander Core '{}': {}", name, err);
+                    }
+                }
+            }
         }
     }
 
@@ -810,6 +887,23 @@ fn main() -> Result<()> {
             Some(1),
             global_target,
             commander.get_sensor(1, vec![0, 1, 2]),
+        ));
+
+        let mock_commander_core_device = MockCommanderCoreDevice::new(380, 60, 40);
+        let commander_core = CommanderCore::new(
+            mock_commander_core_device,
+            "Default Mock Commander Core XT",
+            Some(false),
+            HashMap::new(),
+            HashMap::new(),
+        )
+        .unwrap();
+        regulators.push(Regulator::new(
+            "Default Mock Commander Core XT [Sensor 0]".to_string(),
+            "Default Mock Commander Core XT".to_string(),
+            Some(0),
+            global_target,
+            commander_core.get_sensor(0, vec![3, 4, 5]),
         ));
         initialized_any = true;
     }
