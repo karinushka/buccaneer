@@ -1,4 +1,4 @@
-use log::{debug, error, warn};
+use log::{debug, warn};
 use std::iter::Cycle;
 use std::ops::RangeInclusive;
 use std::{cell::RefCell, rc::Rc};
@@ -9,7 +9,6 @@ const WRITE_PREFIX: u8 = 0x3f;
 const CMD_GET_STATUS: u8 = 0xff;
 const CMD_SET_COOLING: u8 = 0x14;
 
-const TEMPERATURE_OFFSET: usize = 7;
 const FAN_STATUS_OFFSETS: [usize; 3] = [14, 21, 28]; // [("Fan 1", 14), ("Fan 2", 21), ("Pump", 28)]
 
 const FAN_MODE_OFFSETS: [usize; 2] = [0x08, 0x0e];
@@ -25,12 +24,14 @@ const FAN_DUTY_OFFSETS: [usize; 2] = [0x08 + 5, 0x0e + 5];
 // _CMD_SET_LIGHTING3 = 0b110
 //
 
+#[allow(dead_code)]
 enum PumpMode {
     Quiet = 0,
     Balanced = 1,
     Extreme = 2,
 }
 
+#[allow(dead_code)]
 enum FanMode {
     CustomProfile = 0,
     ExternalSensor = 1,
@@ -158,6 +159,7 @@ impl<C: Cooler + 'static> HydroPlatinum<C> {
     ///
     /// # Returns
     /// A `Result` containing a `Vec<u8>` of duty cycles (0-100%), or an error string if the reading fails.
+    #[allow(dead_code)]
     pub fn get_fan_duty(&self) -> Result<Vec<u8>, String> {
         Ok(self.inner.borrow_mut().fan_duty.as_slice().to_vec())
     }
@@ -166,6 +168,7 @@ impl<C: Cooler + 'static> HydroPlatinum<C> {
     ///
     /// # Returns
     /// A `Result` containing a `Vec<u16>` of fan speeds, or an error string if the reading fails.
+    #[allow(dead_code)]
     pub fn get_fan_speed(&self) -> Result<Vec<u16>, String> {
         Ok(self.inner.borrow_mut().fan_speed.as_slice().to_vec())
     }
@@ -262,7 +265,7 @@ impl<C: Cooler + 'static> Sensor for HydroPlatinumSensor<C> {
 Top Fan: {}
 Bottom Fan: {}
 Pump: {}"#,
-            self.hydro.inner.borrow().temperature / 100,
+            self.hydro.inner.borrow().temperature as f32 / 100.0,
             self.hydro.inner.borrow().fan_speed[0],
             self.hydro.inner.borrow().fan_speed[1],
             self.hydro.inner.borrow().fan_speed[2],

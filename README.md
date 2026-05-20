@@ -74,9 +74,52 @@ The application uses a PID (Proportional-Integral-Derivative) control loop to ma
 
 ### Command-line Arguments
 
-- `-t`, `--target <TEMPERATURE>`: Sets the target temperature in Celsius (0-100). Default: `42`.
-- `-d`, `--delta <SECONDS>`: Sets the delta between operational ticks in seconds (0-100). This is how often the controller updates. Default: `5`.
-- `-m`, `--mock`: Runs the application in mock device mode, simulating cooling devices for testing purposes.
+- `-c`, `--config <FILE>`: Path to the TOML configuration file. Default: `buccaneer.toml`.
+- `-t`, `--target <TEMPERATURE>`: Sets the target temperature in Celsius (0-100). Overrides the target defined in the configuration file.
+- `-d`, `--delta <SECONDS>`: Sets the delta between operational ticks in seconds (0-100). Overrides the delta defined in the configuration file.
+- `-m`, `--mock`: Runs the application in mock device mode. If mock devices are defined in the configuration, it will use them; otherwise, it loads default mocks.
+
+### Configuration File
+
+Buccaneer uses a TOML configuration file (defaulting to `buccaneer.toml` in the working directory) to define operational parameters and device relationships, avoiding hardcoded sensor-to-fan mappings.
+
+Here is an example `buccaneer.toml` showing all options:
+
+```toml
+# Operational tick rate in seconds (how often the controller updates)
+delta = 5
+
+# Global target temperature in Celsius (default used if not specified per-device)
+target = 42.0
+
+# List of devices to manage
+[[devices]]
+type = "HydroPlatinum"
+name = "H115i Platinum"
+target = 38.0  # Custom target temperature for this AIO cooler (optional)
+
+[[devices]]
+type = "CommanderPro"
+name = "Commander PRO"
+# For Commander Pro, you map specific sensors to specific lists of fans.
+# You can define multiple regulators (sensor-to-fans mappings) per device.
+regulators = [
+    # Radiator temperature sensor (0) controls fans 0, 1, and 2
+    { sensor = 0, fans = [0, 1, 2], target = 38.0 },
+    # Case exhaust temperature sensor (1) controls case fan 3
+    { sensor = 1, fans = [3] } # Uses the global target of 42.0
+]
+
+# You can also define mock devices for dry-run testing/development
+[[devices]]
+type = "MockHydro"
+name = "Mock Hydro Platinum"
+temp = 3500         # Initial temperature in hundredths of °C (35.00°C)
+change_high = 50    # Duty cycle threshold above which temp decreases
+change_low = 30     # Duty cycle threshold below which temp increases
+target = 40.0
+```
+
 
 ### TUI Controls
 

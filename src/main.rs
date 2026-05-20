@@ -8,16 +8,18 @@ use commander_pro::{CommanderPro, MockCommanderDevice};
 use cooler::Sensor;
 use env_logger::Env;
 use hydro_platinum::{HydroPlatinum, MockHydroDevice};
+use log::{error, warn};
 use ratatui::{
-    DefaultTerminal, Frame,
     crossterm::event::{self, Event, KeyCode},
     layout::{Alignment, Constraint, Layout, Rect},
     style::{Color, Style, Stylize},
     symbols::Marker,
     widgets::{Axis, Block, BorderType, Chart, Dataset, Paragraph, Sparkline},
+    DefaultTerminal, Frame,
 };
 
 mod commander_pro;
+mod config;
 mod cooler;
 mod hydro_platinum;
 
@@ -84,6 +86,7 @@ struct Regulator {
     temp_history: Vec<(f64, f64)>,
     fan_history: Vec<u64>,
     sensor: Box<dyn Sensor>,
+    last_sane_temp: Option<f32>,
 }
 
 impl Regulator {
@@ -98,6 +101,7 @@ impl Regulator {
             temp_history: vec![],
             fan_history: vec![],
             sensor,
+            last_sane_temp: None,
         }
     }
 
@@ -132,9 +136,7 @@ impl Regulator {
     /// * `frame` - The `ratatui::Frame` to draw on.
     /// * `rect` - The `Rect` for the status block.
     fn render_status(&mut self, frame: &mut Frame, rect: Rect) {
-        let text_block = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .title("Status");
+        let text_block = Block::bordered().border_type(BorderType::Rounded).title("Status");
         let status = self.sensor.get_status();
         let paragraph = Paragraph::new(status).left_aligned().block(text_block);
         frame.render_widget(paragraph, rect);
@@ -146,13 +148,11 @@ impl Regulator {
     /// * `frame` - The `ratatui::Frame` to draw on.
     /// * `rect` - The `Rect` for the fan speed sparkline.
     fn render_fan_speed(&self, frame: &mut Frame, rect: Rect) {
-        let block = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .title("Fan Speed");
+        let block = Block::bordered().border_type(BorderType::Rounded).title("Fan Speed");
         let sparkline = Sparkline::default()
             .block(block.title(format!("{}%", self.fan_history.last().unwrap_or(&0))))
             .data(&self.fan_history)
-            // .max(100)
+            .max(100)
             .style(Style::default().fg(Color::Yellow));
         frame.render_widget(sparkline, rect);
     }
@@ -163,39 +163,33 @@ impl Regulator {
     /// * `frame` - The `ratatui::Frame` to draw on.
     /// * `rect` - The `Rect` for the temperature graph.
     fn render_temp_graph(&self, frame: &mut Frame, rect: Rect) {
+        let target = self.controller.target;
+        let y_min = (target - 10.0).max(0.0) as f64;
+        let y_max = (target + 10.0).min(100.0) as f64;
+        let y_min_label = format!("{:.0}", y_min);
+        let y_max_label = format!("{:.0}", y_max);
+
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
             .title_alignment(Alignment::Right)
-            .title(format!(
-                "Target temperature {:.02} °C",
-                self.controller.target
-            ));
-        let datasets = vec![
-            Dataset::default()
-                // .name("data2")
-                .marker(Marker::Dot)
-                .style(Style::default().fg(Color::Cyan))
-                .data(&self.temp_history),
-        ];
+            .title(format!("Target temperature {:.02} °C", target));
+        let datasets = vec![Dataset::default()
+            // .name("data2")
+            .marker(Marker::Dot)
+            .style(Style::default().fg(Color::Cyan))
+            .data(&self.temp_history)];
         let chart = Chart::new(datasets)
             .block(block)
-            .x_axis(
-                Axis::default()
-                    .style(Style::default().fg(Color::Gray))
-                    .bounds([
-                        self.temp_history.first().unwrap_or(&(0.0, 0.0)).0,
-                        1.0 + self.temp_history.last().unwrap_or(&(0.0, 0.0)).0,
-                    ]),
-            )
+            .x_axis(Axis::default().style(Style::default().fg(Color::Gray)).bounds([
+                self.temp_history.first().unwrap_or(&(0.0, 0.0)).0,
+                1.0 + self.temp_history.last().unwrap_or(&(0.0, 0.0)).0,
+            ]))
             .y_axis(
                 Axis::default()
-                    .title(format!(
-                        "{:.02} °C",
-                        self.temp_history.last().unwrap_or(&(0.0, 0.0)).1
-                    ))
+                    .title(format!("{:.02} °C", self.temp_history.last().unwrap_or(&(0.0, 0.0)).1))
                     .style(Style::default().fg(Color::Cyan))
-                    .labels(["20".into(), "80".bold()])
-                    .bounds([20.0, 80.0]),
+                    .labels([y_min_label.into(), y_max_label.bold()])
+                    .bounds([y_min, y_max]),
             );
         frame.render_widget(chart, rect);
     }
@@ -210,21 +204,46 @@ impl Regulator {
         const MAX_SAMPLES: usize = 90;
 
         let last = self.temp_history.last().unwrap_or(&(0.0, 0.0)).0;
-        let temp = self.sensor.get_temperature().unwrap();
+        
+        let temp_reading = self.sensor.get_temperature();
+        let temp = match temp_reading {
+            Ok(t) if t > 0.0 => {
+                self.last_sane_temp = Some(t);
+                t
+            }
+            Ok(t) => {
+                if let Some(cached) = self.last_sane_temp {
+                    warn!("Insane temperature reading ({:.2}°C). Using cached value: {:.2}°C", t, cached);
+                    cached
+                } else {
+                    error!("Insane temperature reading ({:.2}°C) and no cached value available. Falling back to target: {:.2}°C", t, self.controller.target);
+                    self.controller.target
+                }
+            }
+            Err(err) => {
+                if let Some(cached) = self.last_sane_temp {
+                    warn!("Failed to read temperature ({}). Using cached value: {:.2}°C", err, cached);
+                    cached
+                } else {
+                    error!("Failed to read temperature ({}) and no cached value available. Falling back to target: {:.2}°C", err, self.controller.target);
+                    self.controller.target
+                }
+            }
+        };
+
         // Always run the fans at 20% base speed.
         let fan_duty = ((0.2 + 0.8 * self.controller.control(temp, elapsed)) * 100.0) as u8;
         let last_fan_duty = *self.fan_history.last().unwrap_or(&20) as u8;
-        if last_fan_duty != fan_duty {
-            // println!("Setting fan duty");
-            self.sensor.set_fan_duty(fan_duty).unwrap()
-        }
+        if last_fan_duty != fan_duty
+            && let Err(err) = self.sensor.set_fan_duty(fan_duty) {
+                error!("Failed to set fan duty: {}", err);
+            }
 
         if self.temp_history.len() >= MAX_SAMPLES {
             self.temp_history.remove(0);
             self.fan_history.remove(0);
         }
-        self.temp_history
-            .push((last + 1000.0 * elapsed.as_secs_f64(), temp as f64));
+        self.temp_history.push((last + 1000.0 * elapsed.as_secs_f64(), temp as f64));
         self.fan_history.push(fan_duty as u64);
     }
 }
@@ -242,11 +261,10 @@ impl App {
     /// # Arguments
     /// * `frame` - The `ratatui::Frame` to draw on.
     fn draw(&mut self, frame: &mut Frame) {
-        let stripes = Layout::vertical(vec![
-            Constraint::Min(20),
-            Constraint::Percentage(100 / self.regulators.len() as u16),
-        ])
-        .split(frame.area());
+        let constraints: Vec<Constraint> = (0..self.regulators.len())
+            .map(|_| Constraint::Fill(1))
+            .collect();
+        let stripes = Layout::vertical(constraints).split(frame.area());
         for i in 0..self.regulators.len() {
             let [rect] = Layout::horizontal(vec![Constraint::Min(100)]).areas(stripes[i]);
             self.regulators[i].render(frame, rect, self.focus == i);
@@ -268,8 +286,8 @@ impl App {
             terminal.draw(|frame| self.draw(frame))?;
 
             let timeout = tick_rate.saturating_sub(last_tick.elapsed());
-            if event::poll(timeout)? {
-                if let Event::Key(key) = event::read()? {
+            if event::poll(timeout)?
+                && let Event::Key(key) = event::read()? {
                     match key.code {
                         KeyCode::Char('q') => {
                             return Ok(());
@@ -287,7 +305,6 @@ impl App {
                         _ => (),
                     }
                 }
-            }
             if last_tick.elapsed() >= tick_rate {
                 self.regulators
                     .iter_mut()
@@ -312,101 +329,147 @@ fn main() -> Result<()> {
         .version("1.0")
         .about("Regulates fan speed according to set target temperature.")
         .args([
+            Arg::new("config")
+                .short('c')
+                .long("config")
+                .help("Path to TOML config file")
+                .default_value("buccaneer.toml"),
             Arg::new("target")
                 .short('t')
                 .long("target")
-                .help("Target temperature (between 0 and 100)")
-                .default_value("42")
+                .help("Target temperature override (between 0 and 100)")
                 .value_parser(clap::value_parser!(u8).range(0..100)),
             Arg::new("delta")
                 .short('d')
                 .long("delta")
-                .help("Delta between operational ticks")
-                .default_value("5")
+                .help("Delta between operational ticks override")
                 .value_parser(clap::value_parser!(u8).range(0..100)),
             Arg::new("mock")
-                .short('m') // You can use a short flag like -d
-                .long("mock") // Or a long flag like --debug
-                .help("Run in mock device mode")
-                .action(clap::ArgAction::SetTrue), // This is the key!
+                .short('m')
+                .long("mock")
+                .help("Run in mock device mode (ignores config devices)")
+                .action(clap::ArgAction::SetTrue),
         ])
         .get_matches();
 
-    let target_temp: f32 =
-        (*((matches.get_one("target").expect("required argument")) as &u8)).into();
-    let mock_mode: bool = *matches.get_one("mock").expect("required argument");
-    let delta: u8 = *matches.get_one("delta").unwrap();
+    let config_path = matches.get_one::<String>("config").unwrap();
+    let mock_mode = *matches.get_one::<bool>("mock").unwrap();
 
-    let sensors = if mock_mode {
+    let config = match config::Config::load_from_file(config_path) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            error!("Failed to load config: {}", err);
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, err));
+        }
+    };
+
+    let global_target = matches
+        .get_one::<u8>("target")
+        .map(|t| *t as f32)
+        .or(config.target)
+        .unwrap_or(42.0);
+
+    let delta = matches
+        .get_one::<u8>("delta")
+        .copied()
+        .or(config.delta)
+        .unwrap_or(5);
+
+    let mut regulators = Vec::new();
+    let mut initialized_any = false;
+
+    for dev_cfg in config.devices {
+        match dev_cfg {
+            config::DeviceConfig::HydroPlatinum { name, target } => {
+                if mock_mode {
+                    continue;
+                }
+                let target_val = target.unwrap_or(global_target);
+                match cooler::open_device(&name).and_then(HydroPlatinum::new) {
+                    Ok(platinum) => {
+                        regulators.push(Regulator::new(target_val, platinum.get_sensor()));
+                        initialized_any = true;
+                    }
+                    Err(err) => {
+                        error!("Failed to initialize Hydro Platinum '{}': {}", name, err);
+                    }
+                }
+            }
+            config::DeviceConfig::CommanderPro { name, regulators: reg_configs } => {
+                if mock_mode {
+                    continue;
+                }
+                match cooler::open_device(&name).and_then(CommanderPro::new) {
+                    Ok(commander) => {
+                        for reg_cfg in reg_configs {
+                            let target_val = reg_cfg.target.unwrap_or(global_target);
+                            let sensor = commander.get_sensor(reg_cfg.sensor, reg_cfg.fans);
+                            regulators.push(Regulator::new(target_val, sensor));
+                        }
+                        initialized_any = true;
+                    }
+                    Err(err) => {
+                        error!("Failed to initialize Commander Pro '{}': {}", name, err);
+                    }
+                }
+            }
+            config::DeviceConfig::MockHydro { name, temp, change_high, change_low, target } => {
+                let target_val = target.unwrap_or(global_target);
+                let mock_device = MockHydroDevice::new(temp, change_high, change_low);
+                match HydroPlatinum::new(mock_device) {
+                    Ok(platinum) => {
+                        regulators.push(Regulator::new(target_val, platinum.get_sensor()));
+                        initialized_any = true;
+                    }
+                    Err(err) => {
+                        error!("Failed to initialize Mock Hydro '{}': {}", name, err);
+                    }
+                }
+            }
+            config::DeviceConfig::MockCommander {
+                name,
+                temp,
+                change_high,
+                change_low,
+                regulators: reg_configs,
+            } => {
+                let mock_device = MockCommanderDevice::new(temp, change_high, change_low);
+                match CommanderPro::new(mock_device) {
+                    Ok(commander) => {
+                        for reg_cfg in reg_configs {
+                            let target_val = reg_cfg.target.unwrap_or(global_target);
+                            let sensor = commander.get_sensor(reg_cfg.sensor, reg_cfg.fans);
+                            regulators.push(Regulator::new(target_val, sensor));
+                        }
+                        initialized_any = true;
+                    }
+                    Err(err) => {
+                        error!("Failed to initialize Mock Commander '{}': {}", name, err);
+                    }
+                }
+            }
+        }
+    }
+
+    if mock_mode && !initialized_any {
+        warn!("Mock mode active but no mock devices in config. Loading defaults.");
         let mock_hydro_device = MockHydroDevice::new(4000, 50, 30);
         let hydro = HydroPlatinum::new(mock_hydro_device).unwrap();
-        let hydro_sensor = hydro.get_sensor();
+        regulators.push(Regulator::new(global_target, hydro.get_sensor()));
 
         let mock_commander_device = MockCommanderDevice::new(4000, 60, 40);
         let commander = CommanderPro::new(mock_commander_device).unwrap();
-        let commander_sensor = commander.get_sensor_top_fans(1);
+        regulators.push(Regulator::new(global_target, commander.get_sensor(1, vec![0, 1, 2])));
+        initialized_any = true;
+    }
 
-        vec![hydro_sensor, commander_sensor]
-    } else {
-        let device = cooler::open_device("H115i Platinum").and_then(HydroPlatinum::new);
-        let platinum = match device {
-            Err(err) => {
-                println!("{err}");
-                return Ok(());
-            }
-            Ok(device) => device,
-        };
-
-        println!(
-            "Platinum temperature: {}",
-            platinum.get_temperature().unwrap()
-        );
-        let speed = platinum.get_fan_speed().unwrap().to_vec();
-        platinum
-            .get_fan_duty()
-            .unwrap()
-            .iter()
-            .zip(speed)
-            .for_each(|(duty, speed)| {
-                println!("speed: {speed} duty: {duty}%");
-            });
-
-        println!("\nCommander Pro:");
-        let device = cooler::open_device("Commander PRO").and_then(CommanderPro::new);
-        let commander = match device {
-            Err(err) => {
-                println!("{err}");
-                return Ok(());
-            }
-            Ok(device) => device,
-        };
-
-        for (sensor, name) in (0..commander.sensors()).zip(["Radiator", "CPU", "GPU", "Bottom"]) {
-            println!(
-                "sensor: {name} {}",
-                commander.get_temperature(sensor as u8).unwrap()
-            )
-        }
-        for (fan, name) in (0..commander.fans()).zip(["R1", "R2", "R3", "Back", "Bottom"]) {
-            println!(
-                "fan: {name} {}",
-                commander.get_fan_speed(fan as u8).unwrap()
-            )
-        }
-
-        vec![platinum.get_sensor(), commander.get_sensor_top_fans(0)]
-    };
-    let regulators = sensors
-        .into_iter()
-        .map(|s| Regulator::new(target_temp, s))
-        .collect();
+    if !initialized_any {
+        error!("No devices could be initialized. Exiting.");
+        return Err(std::io::Error::other("No devices initialized"));
+    }
 
     let terminal = ratatui::init();
-    let app = App {
-        delta,
-        regulators,
-        focus: 0,
-    };
+    let app = App { delta, regulators, focus: 0 };
     let app_result = app.run(terminal);
     ratatui::restore();
     app_result

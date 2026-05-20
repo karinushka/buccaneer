@@ -160,6 +160,7 @@ impl<C: Cooler + 'static> CommanderPro<C> {
     ///
     /// # Returns
     /// The number of available sensors.
+    #[allow(dead_code)]
     pub fn sensors(&self) -> usize {
         self.inner.borrow_mut().sensors.len()
     }
@@ -168,25 +169,27 @@ impl<C: Cooler + 'static> CommanderPro<C> {
     ///
     /// # Returns
     /// The number of available fan channels.
+    #[allow(dead_code)]
     pub fn fans(&self) -> usize {
         self.inner.borrow_mut().fans.len()
     }
 
     /// Creates a `CommanderSensor` instance configured to read temperature from a specific sensor
-    /// and control a predefined set of top fans.
+    /// and control a specified set of fans.
     ///
     /// # Arguments
     /// * `sensor` - The index of the temperature sensor to use (0-indexed).
+    /// * `fans` - A vector of fan indices to control.
     ///
     /// # Returns
     /// A boxed `Sensor` trait object.
-    pub fn get_sensor_top_fans(&self, sensor: u8) -> Box<dyn Sensor> {
+    pub fn get_sensor(&self, sensor: u8, fans: Vec<u8>) -> Box<dyn Sensor> {
         Box::new(CommanderSensor {
             commander: CommanderPro {
                 inner: self.inner.clone(),
             },
             temp_sensor: sensor,
-            fans: vec![0, 1, 2],
+            fans,
         })
     }
 

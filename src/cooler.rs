@@ -121,6 +121,7 @@ pub fn open_device(name: &str) -> Result<HidDevice, String> {
 }
 
 /// A mock implementation of the `Cooler` trait for testing purposes.
+#[allow(dead_code)]
 #[derive(Debug)]
 pub struct MockCooler {
     answers: Vec<(Vec<u8>, Vec<u8>)>,
@@ -130,6 +131,7 @@ pub struct MockCooler {
 
 impl MockCooler {
     /// Creates a new `MockCooler` instance.
+    #[allow(dead_code)]
     pub fn new() -> Self {
         MockCooler {
             answers: Vec::new(),
@@ -145,6 +147,7 @@ impl MockCooler {
     /// # Arguments
     /// * `command` - The expected command bytes.
     /// * `resp` - The response bytes to return for the given command.
+    #[allow(dead_code)]
     pub fn add_response(&mut self, command: Vec<u8>, resp: Vec<u8>) {
         self.answers.push((command, resp));
     }
