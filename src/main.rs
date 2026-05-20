@@ -356,7 +356,7 @@ fn backend_loop(
     let mut last_tick = Instant::now();
 
     // Broadcast initial state snapshot immediately so TUI draws immediately
-    let initial_state = AppState {
+    let mut current_app_state = AppState {
         regulators: regulators
             .iter_mut()
             .map(|r| {
@@ -377,11 +377,12 @@ fn backend_loop(
     // Write to shared state lock immediately
     {
         let mut lock = shared_state.write().unwrap();
-        *lock = Some(initial_state.clone());
+        *lock = Some(current_app_state.clone());
     }
-    let _ = state_tx.send(initial_state);
+    let _ = state_tx.send(current_app_state.clone());
 
     loop {
+        let mut state_changed = false;
         // 1. Non-blocking check for incoming user commands from TUI or Config Watcher
         while let Ok(cmd) = command_rx.try_recv() {
             match cmd {
@@ -391,6 +392,8 @@ fn backend_loop(
                 } => {
                     if regulator_idx < regulators.len() {
                         regulators[regulator_idx].controller.target = target;
+                        current_app_state.regulators[regulator_idx].target = target;
+                        state_changed = true;
                     }
                 }
                 BackendCommand::ReloadConfig(new_config) => {
@@ -399,7 +402,7 @@ fn backend_loop(
                     
                     let global_target = cli_target_override.or(new_config.target).unwrap_or(42.0);
                     
-                    for regulator in &mut regulators {
+                    for (idx, regulator) in regulators.iter_mut().enumerate() {
                         if let Some(device_cfg) = new_config.devices.iter().find(|d| match d {
                             config::DeviceConfig::HydroPlatinum { name, .. } => name == &regulator.device_name,
                             config::DeviceConfig::CommanderPro { name, .. } => name == &regulator.device_name,
@@ -423,11 +426,24 @@ fn backend_loop(
                                 }
                             };
                             regulator.controller.target = target_val;
+                            current_app_state.regulators[idx].target = target_val;
                             log::info!("Reloaded target temperature for {}: {:.2}°C", regulator.name, target_val);
                         }
                     }
+                    state_changed = true;
                 }
                 BackendCommand::Quit => return,
+            }
+        }
+
+        if state_changed {
+            // Broadcast updated state immediately (fast path, no hardware reads)
+            {
+                let mut lock = shared_state.write().unwrap();
+                *lock = Some(current_app_state.clone());
+            }
+            if state_tx.send(current_app_state.clone()).is_err() {
+                return;
             }
         }
 
@@ -439,8 +455,8 @@ fn backend_loop(
             }
             last_tick = Instant::now();
 
-            // 3. Broadcast updated state snapshot
-            let app_state = AppState {
+            // 3. Broadcast updated state snapshot (slow path, reads hardware)
+            current_app_state = AppState {
                 regulators: regulators
                     .iter_mut()
                     .map(|r| {
@@ -461,10 +477,10 @@ fn backend_loop(
             // Write to shared state lock for Prometheus server
             {
                 let mut lock = shared_state.write().unwrap();
-                *lock = Some(app_state.clone());
+                *lock = Some(current_app_state.clone());
             }
 
-            if state_tx.send(app_state).is_err() {
+            if state_tx.send(current_app_state.clone()).is_err() {
                 // Frontend disconnected, shutdown backend
                 return;
             }
