@@ -3,8 +3,10 @@ use std::collections::HashMap;
 use std::iter::Cycle;
 use std::ops::RangeInclusive;
 
-use crate::cooler::{Cooler, REPORT_LENGTH, Sensor};
+use crate::cooler::{Cooler, CoolingDevice, DeviceSnapshot, FanDuty, REPORT_LENGTH};
 use crate::error::{BuccaneerError, BuccaneerResult};
+
+
 
 const WRITE_PREFIX: u8 = 0x3f;
 const CMD_GET_STATUS: u8 = 0xff;
@@ -128,10 +130,10 @@ impl<C: Cooler + 'static> HydroPlatinum<C> {
     }
 }
 
-impl<C: Cooler + 'static> Sensor for HydroPlatinum<C> {
+impl<C: Cooler + 'static> HydroPlatinum<C> {
     /// Retrieves the current liquid temperature from the Hydro Platinum cooler.
     /// Also updates internal fan duty and speed states.
-    fn get_temperature(&mut self) -> BuccaneerResult<f32> {
+    pub fn get_temperature(&mut self) -> BuccaneerResult<f32> {
         let out = self.send_command(CMD_GET_STATUS, None)?;
         if out.is_empty() {
             return Err(BuccaneerError::Protocol(
@@ -152,7 +154,7 @@ impl<C: Cooler + 'static> Sensor for HydroPlatinum<C> {
     }
 
     /// Sets the fan duty cycle (speed) for all controllable fans on the Hydro Platinum.
-    fn set_fan_duty(&mut self, duty: u8) -> BuccaneerResult<()> {
+    pub fn set_fan_duty(&mut self, duty: u8) -> BuccaneerResult<()> {
         const SET_COOLING_DATA_LENGTH: usize = REPORT_LENGTH - 4;
         const SET_COOLING_DATA_PREFIX: [u8; 8] = [0x0, 0xff, 0x5, 0xff, 0xff, 0xff, 0xff, 0xff];
 
@@ -176,62 +178,56 @@ impl<C: Cooler + 'static> Sensor for HydroPlatinum<C> {
 
         Ok(())
     }
+}
 
-    /// Retrieves a formatted status string for the Hydro Platinum.
-    fn get_status(&mut self) -> String {
+impl<C: Cooler + 'static> CoolingDevice for HydroPlatinum<C> {
+
+    fn read_snapshot(&mut self) -> BuccaneerResult<DeviceSnapshot> {
+        let temp_val = self.get_temperature()?;
+        let mut temperatures = HashMap::new();
         let temp_label = self
             .temp_labels
             .get("temp")
-            .map(|s| s.as_str())
-            .unwrap_or("Liquid");
+            .cloned()
+            .unwrap_or_else(|| "Liquid".to_string());
+        temperatures.insert(temp_label, temp_val);
+
+        let mut fan_rpms = HashMap::new();
         let fan1_label = self
             .fan_labels
             .get("fan1")
-            .map(|s| s.as_str())
-            .unwrap_or("Top Fan");
+            .cloned()
+            .unwrap_or_else(|| "Top Fan".to_string());
         let fan2_label = self
             .fan_labels
             .get("fan2")
-            .map(|s| s.as_str())
-            .unwrap_or("Bottom Fan");
+            .cloned()
+            .unwrap_or_else(|| "Bottom Fan".to_string());
         let pump_label = self
             .fan_labels
             .get("pump")
-            .map(|s| s.as_str())
-            .unwrap_or("Pump");
+            .cloned()
+            .unwrap_or_else(|| "Pump".to_string());
 
-        format!(
-            r#"{}: {:.02} °C
-{}: {}
-{}: {}
-{}: {}"#,
-            temp_label,
-            self.temperature as f32 / 100.0,
-            fan1_label,
-            self.fan_speed[0],
-            fan2_label,
-            self.fan_speed[1],
-            pump_label,
-            self.fan_speed[2],
-        )
+        fan_rpms.insert(fan1_label, self.fan_speed[0]);
+        fan_rpms.insert(fan2_label, self.fan_speed[1]);
+        fan_rpms.insert(pump_label, self.fan_speed[2]);
+
+        Ok(DeviceSnapshot {
+            temperatures,
+            fan_rpms,
+        })
     }
 
-    fn get_all_temperatures(&mut self) -> BuccaneerResult<HashMap<String, f32>> {
-        let mut map = HashMap::new();
-        let temp_label = self
-            .temp_labels
-            .get("temp")
-            .map(|s| s.clone())
-            .unwrap_or_else(|| "Liquid".to_string());
-        let temp = self.temperature as f32 / 100.0;
-        if temp > 0.0 {
-            map.insert(temp_label, temp);
-        }
-        Ok(map)
+    fn apply_duties(&mut self, duties: &HashMap<String, FanDuty>) -> BuccaneerResult<()> {
+        let max_duty = duties.values().map(|d| d.value()).max().unwrap_or(30);
+        self.set_fan_duty(max_duty)?;
+        Ok(())
     }
 }
 
 pub struct MockHydroDevice {
+
     response: Vec<u8>,
     temp: u16,
     fans: [u8; 3],

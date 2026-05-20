@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     io::Result,
     sync::mpsc::{self, Receiver, Sender},
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex, RwLock},
     thread,
     time::{Duration, Instant},
 };
@@ -11,8 +11,10 @@ use clap::{Arg, Command};
 use commander_core::{CommanderCore, MockCommanderCoreDevice};
 use commander_pro::{CommanderPro, MockCommanderDevice};
 
-use cooler::Sensor;
+use cooler::{CoolingDevice, FanDuty};
 use env_logger::Env;
+
+
 use hydro_platinum::{HydroPlatinum, MockHydroDevice};
 use log::{error, warn};
 use notify::{EventKind, RecursiveMode, Watcher};
@@ -84,7 +86,9 @@ struct Regulator {
     controller: PIDController,
     temp_history: Vec<(f64, f64)>,
     fan_history: Vec<u64>,
-    sensor: Box<dyn Sensor>,
+    device: Arc<Mutex<dyn CoolingDevice>>,
+    sensor_label: String,
+    fan_labels: Vec<String>,
     last_sane_temp: Option<f32>,
 }
 
@@ -95,7 +99,9 @@ impl Regulator {
         device_name: String,
         sensor_index: Option<u8>,
         target: f32,
-        sensor: Box<dyn Sensor>,
+        device: Arc<Mutex<dyn CoolingDevice>>,
+        sensor_label: String,
+        fan_labels: Vec<String>,
     ) -> Self {
         Self {
             name,
@@ -104,7 +110,9 @@ impl Regulator {
             controller: PIDController::new(target),
             temp_history: vec![],
             fan_history: vec![],
-            sensor,
+            device,
+            sensor_label,
+            fan_labels,
             last_sane_temp: None,
         }
     }
@@ -115,7 +123,32 @@ impl Regulator {
 
         let last = self.temp_history.last().unwrap_or(&(0.0, 0.0)).0;
 
-        let temp_reading = self.sensor.get_temperature();
+        let temp_reading = {
+            let mut dev = self.device.lock().unwrap();
+            match dev.read_snapshot() {
+                Ok(snap) => {
+                    let temp_opt = snap
+                        .temperatures
+                        .get(&self.sensor_label)
+                        .or_else(|| {
+                            if let Some(idx) = self.sensor_index {
+                                snap.temperatures.get(&format!("{}", idx))
+                            } else {
+                                None
+                            }
+                        })
+                        .or_else(|| snap.temperatures.values().next())
+                        .copied();
+                    temp_opt.ok_or_else(|| {
+                        crate::error::BuccaneerError::Protocol(
+                            "Sensor not found in snapshot".to_string(),
+                        )
+                    })
+                }
+                Err(e) => Err(e),
+            }
+        };
+
         let temp = match temp_reading {
             Ok(t) if t > 0.0 => {
                 self.last_sane_temp = Some(t);
@@ -156,10 +189,16 @@ impl Regulator {
         // Always run the fans at 20% base speed.
         let fan_duty = ((0.2 + 0.8 * self.controller.control(temp, elapsed)) * 100.0) as u8;
         let last_fan_duty = *self.fan_history.last().unwrap_or(&20) as u8;
-        if last_fan_duty != fan_duty
-            && let Err(err) = self.sensor.set_fan_duty(fan_duty)
-        {
-            error!("Failed to set fan duty: {}", err);
+        if last_fan_duty != fan_duty {
+            if let Ok(duty_val) = FanDuty::new(fan_duty) {
+                let mut duties = HashMap::new();
+                for label in &self.fan_labels {
+                    duties.insert(label.clone(), duty_val);
+                }
+                if let Err(err) = self.device.lock().unwrap().apply_duties(&duties) {
+                    error!("Failed to set fan duty: {}", err);
+                }
+            }
         }
 
         if self.temp_history.len() >= MAX_SAMPLES {
@@ -171,6 +210,7 @@ impl Regulator {
         self.fan_history.push(fan_duty as u64);
     }
 }
+
 
 /// Snapshot state for a single regulator sent to the TUI.
 #[derive(Clone, Debug)]
@@ -364,19 +404,23 @@ fn backend_loop(
         regulators: regulators
             .iter_mut()
             .map(|r| {
-                let all_temps = r.sensor.get_all_temperatures().unwrap_or_default();
+                let (status_text, all_temps) = match r.device.lock().unwrap().read_snapshot() {
+                    Ok(snap) => (snap.format_status(), snap.temperatures),
+                    Err(_) => ("-".to_string(), HashMap::new()),
+                };
                 RegulatorState {
                     name: r.name.clone(),
                     device_name: r.device_name.clone(),
                     target: r.controller.target,
                     temp_history: r.temp_history.clone(),
                     fan_history: r.fan_history.clone(),
-                    status_text: r.sensor.get_status(),
+                    status_text,
                     all_temperatures: all_temps,
                 }
             })
             .collect(),
     };
+
     
     // Write to shared state lock immediately
     {
@@ -474,19 +518,23 @@ fn backend_loop(
                 regulators: regulators
                     .iter_mut()
                     .map(|r| {
-                        let all_temps = r.sensor.get_all_temperatures().unwrap_or_default();
+                        let (status_text, all_temps) = match r.device.lock().unwrap().read_snapshot() {
+                            Ok(snap) => (snap.format_status(), snap.temperatures),
+                            Err(_) => ("-".to_string(), HashMap::new()),
+                        };
                         RegulatorState {
                             name: r.name.clone(),
                             device_name: r.device_name.clone(),
                             target: r.controller.target,
                             temp_history: r.temp_history.clone(),
                             fan_history: r.fan_history.clone(),
-                            status_text: r.sensor.get_status(),
+                            status_text,
                             all_temperatures: all_temps,
                         }
                     })
                     .collect(),
             };
+
 
             // Write to shared state lock for Prometheus server
             {
@@ -694,15 +742,24 @@ fn main() -> Result<()> {
                 }
                 let target_val = target.unwrap_or(global_target);
                 match cooler::open_device(&name)
-                    .and_then(|dev| HydroPlatinum::new(dev, temp_labels, fan_labels))
+                    .and_then(|dev| HydroPlatinum::new(dev, temp_labels.clone(), fan_labels.clone()))
                 {
                     Ok(platinum) => {
+                        let s_label = temp_labels.get("temp").cloned().unwrap_or_else(|| "Liquid".to_string());
+                        let f_labels = vec![
+                            fan_labels.get("fan1").cloned().unwrap_or_else(|| "Top Fan".to_string()),
+                            fan_labels.get("fan2").cloned().unwrap_or_else(|| "Bottom Fan".to_string()),
+                            fan_labels.get("pump").cloned().unwrap_or_else(|| "Pump".to_string()),
+                        ];
+                        let device: Arc<Mutex<dyn CoolingDevice>> = Arc::new(Mutex::new(platinum));
                         regulators.push(Regulator::new(
                             name.clone(),
                             name.clone(),
                             None,
                             target_val,
-                            Box::new(platinum),
+                            device,
+                            s_label,
+                            f_labels,
                         ));
                         initialized_any = true;
                     }
@@ -721,23 +778,27 @@ fn main() -> Result<()> {
                     continue;
                 }
                 match cooler::open_device(&name)
-                    .and_then(|dev| CommanderPro::new(dev, temp_labels, fan_labels))
+                    .and_then(|dev| CommanderPro::new(dev, temp_labels.clone(), fan_labels.clone()))
                 {
                     Ok(commander) => {
+                        let device: Arc<Mutex<dyn CoolingDevice>> = Arc::new(Mutex::new(commander));
                         for reg_cfg in reg_configs {
                             let target_val = reg_cfg.target.unwrap_or(global_target);
-                            let sensor = commander.get_sensor(reg_cfg.sensor, reg_cfg.fans);
-                            // Custom names for sub-regulators!
+                            let s_label = temp_labels.get(&reg_cfg.sensor.to_string()).cloned().unwrap_or_else(|| format!("Temp {}", reg_cfg.sensor));
+                            let f_labels = reg_cfg.fans.iter().map(|f| fan_labels.get(&f.to_string()).cloned().unwrap_or_else(|| format!("Fan {}", f))).collect();
                             regulators.push(Regulator::new(
                                 format!("{} [Sensor {}]", name, reg_cfg.sensor),
                                 name.clone(),
                                 Some(reg_cfg.sensor),
                                 target_val,
-                                sensor,
+                                device.clone(),
+                                s_label,
+                                f_labels,
                             ));
                         }
                         initialized_any = true;
                     }
+
                     Err(err) => {
                         error!("Failed to initialize Commander Pro '{}': {}", name, err);
                     }
@@ -753,23 +814,35 @@ fn main() -> Result<()> {
                 if mock_mode {
                     continue;
                 }
+                let has_pump_val = has_pump.unwrap_or(false);
                 match cooler::open_device(&name)
-                    .and_then(|dev| CommanderCore::new(dev, &name, has_pump, temp_labels, fan_labels))
+                    .and_then(|dev| CommanderCore::new(dev, &name, has_pump, temp_labels.clone(), fan_labels.clone()))
                 {
                     Ok(commander) => {
+                        let device: Arc<Mutex<dyn CoolingDevice>> = Arc::new(Mutex::new(commander));
                         for reg_cfg in reg_configs {
                             let target_val = reg_cfg.target.unwrap_or(global_target);
-                            let sensor = commander.get_sensor(reg_cfg.sensor, reg_cfg.fans);
+                            let s_label = temp_labels.get(&reg_cfg.sensor.to_string()).cloned().unwrap_or_else(|| {
+                                if has_pump_val && reg_cfg.sensor == 0 { "Water Temp".to_string() } else { format!("Temp {}", if has_pump_val { reg_cfg.sensor } else { reg_cfg.sensor + 1 }) }
+                            });
+                            let f_labels = reg_cfg.fans.iter().map(|f| {
+                                fan_labels.get(&f.to_string()).cloned().unwrap_or_else(|| {
+                                    if has_pump_val && *f == 0 { "Pump Speed".to_string() } else { format!("Fan {}", if has_pump_val { *f } else { *f + 1 }) }
+                                })
+                            }).collect();
                             regulators.push(Regulator::new(
                                 format!("{} [Sensor {}]", name, reg_cfg.sensor),
                                 name.clone(),
                                 Some(reg_cfg.sensor),
                                 target_val,
-                                sensor,
+                                device.clone(),
+                                s_label,
+                                f_labels,
                             ));
                         }
                         initialized_any = true;
                     }
+
                     Err(err) => {
                         error!("Failed to initialize Commander Core '{}': {}", name, err);
                     }
@@ -786,14 +859,23 @@ fn main() -> Result<()> {
             } => {
                 let target_val = target.unwrap_or(global_target);
                 let mock_device = MockHydroDevice::new(temp, change_high, change_low);
-                match HydroPlatinum::new(mock_device, temp_labels, fan_labels) {
+                match HydroPlatinum::new(mock_device, temp_labels.clone(), fan_labels.clone()) {
                     Ok(platinum) => {
+                        let s_label = temp_labels.get("temp").cloned().unwrap_or_else(|| "Liquid".to_string());
+                        let f_labels = vec![
+                            fan_labels.get("fan1").cloned().unwrap_or_else(|| "Top Fan".to_string()),
+                            fan_labels.get("fan2").cloned().unwrap_or_else(|| "Bottom Fan".to_string()),
+                            fan_labels.get("pump").cloned().unwrap_or_else(|| "Pump".to_string()),
+                        ];
+                        let device: Arc<Mutex<dyn CoolingDevice>> = Arc::new(Mutex::new(platinum));
                         regulators.push(Regulator::new(
                             name.clone(),
                             name.clone(),
                             None,
                             target_val,
-                            Box::new(platinum),
+                            device,
+                            s_label,
+                            f_labels,
                         ));
                         initialized_any = true;
                     }
@@ -812,21 +894,26 @@ fn main() -> Result<()> {
                 fan_labels,
             } => {
                 let mock_device = MockCommanderDevice::new(temp, change_high, change_low);
-                match CommanderPro::new(mock_device, temp_labels, fan_labels) {
+                match CommanderPro::new(mock_device, temp_labels.clone(), fan_labels.clone()) {
                     Ok(commander) => {
+                        let device: Arc<Mutex<dyn CoolingDevice>> = Arc::new(Mutex::new(commander));
                         for reg_cfg in reg_configs {
                             let target_val = reg_cfg.target.unwrap_or(global_target);
-                            let sensor = commander.get_sensor(reg_cfg.sensor, reg_cfg.fans);
+                            let s_label = temp_labels.get(&reg_cfg.sensor.to_string()).cloned().unwrap_or_else(|| format!("Temp {}", reg_cfg.sensor));
+                            let f_labels = reg_cfg.fans.iter().map(|f| fan_labels.get(&f.to_string()).cloned().unwrap_or_else(|| format!("Fan {}", f))).collect();
                             regulators.push(Regulator::new(
                                 format!("{} [Sensor {}]", name, reg_cfg.sensor),
                                 name.clone(),
                                 Some(reg_cfg.sensor),
                                 target_val,
-                                sensor,
+                                device.clone(),
+                                s_label,
+                                f_labels,
                             ));
                         }
                         initialized_any = true;
                     }
+
                     Err(err) => {
                         error!("Failed to initialize Mock Commander '{}': {}", name, err);
                     }
@@ -842,22 +929,34 @@ fn main() -> Result<()> {
                 temp_labels,
                 fan_labels,
             } => {
+                let has_pump_val = has_pump.unwrap_or(false);
                 let mock_device = MockCommanderCoreDevice::new(temp, change_high, change_low);
-                match CommanderCore::new(mock_device, &name, has_pump, temp_labels, fan_labels) {
+                match CommanderCore::new(mock_device, &name, has_pump, temp_labels.clone(), fan_labels.clone()) {
                     Ok(commander) => {
+                        let device: Arc<Mutex<dyn CoolingDevice>> = Arc::new(Mutex::new(commander));
                         for reg_cfg in reg_configs {
                             let target_val = reg_cfg.target.unwrap_or(global_target);
-                            let sensor = commander.get_sensor(reg_cfg.sensor, reg_cfg.fans);
+                            let s_label = temp_labels.get(&reg_cfg.sensor.to_string()).cloned().unwrap_or_else(|| {
+                                if has_pump_val && reg_cfg.sensor == 0 { "Water Temp".to_string() } else { format!("Temp {}", if has_pump_val { reg_cfg.sensor } else { reg_cfg.sensor + 1 }) }
+                            });
+                            let f_labels = reg_cfg.fans.iter().map(|f| {
+                                fan_labels.get(&f.to_string()).cloned().unwrap_or_else(|| {
+                                    if has_pump_val && *f == 0 { "Pump Speed".to_string() } else { format!("Fan {}", if has_pump_val { *f } else { *f + 1 }) }
+                                })
+                            }).collect();
                             regulators.push(Regulator::new(
                                 format!("{} [Sensor {}]", name, reg_cfg.sensor),
                                 name.clone(),
                                 Some(reg_cfg.sensor),
                                 target_val,
-                                sensor,
+                                device.clone(),
+                                s_label,
+                                f_labels,
                             ));
                         }
                         initialized_any = true;
                     }
+
                     Err(err) => {
                         error!("Failed to initialize Mock Commander Core '{}': {}", name, err);
                     }
@@ -870,23 +969,29 @@ fn main() -> Result<()> {
         warn!("Mock mode active but no mock devices in config. Loading defaults.");
         let mock_hydro_device = MockHydroDevice::new(4000, 50, 30);
         let hydro = HydroPlatinum::new(mock_hydro_device, HashMap::new(), HashMap::new()).unwrap();
+        let hydro_dev: Arc<Mutex<dyn CoolingDevice>> = Arc::new(Mutex::new(hydro));
         regulators.push(Regulator::new(
             "Default Mock Hydro".to_string(),
             "Default Mock Hydro".to_string(),
             None,
             global_target,
-            Box::new(hydro),
+            hydro_dev,
+            "Liquid".to_string(),
+            vec!["Top Fan".to_string(), "Bottom Fan".to_string(), "Pump".to_string()],
         ));
 
         let mock_commander_device = MockCommanderDevice::new(4000, 60, 40);
         let commander =
             CommanderPro::new(mock_commander_device, HashMap::new(), HashMap::new()).unwrap();
+        let cmdr_dev: Arc<Mutex<dyn CoolingDevice>> = Arc::new(Mutex::new(commander));
         regulators.push(Regulator::new(
             "Default Mock Commander [Sensor 1]".to_string(),
             "Default Mock Commander".to_string(),
             Some(1),
             global_target,
-            commander.get_sensor(1, vec![0, 1, 2]),
+            cmdr_dev,
+            "Temp 1".to_string(),
+            vec!["Fan 0".to_string(), "Fan 1".to_string(), "Fan 2".to_string()],
         ));
 
         let mock_commander_core_device = MockCommanderCoreDevice::new(380, 60, 40);
@@ -898,15 +1003,19 @@ fn main() -> Result<()> {
             HashMap::new(),
         )
         .unwrap();
+        let core_dev: Arc<Mutex<dyn CoolingDevice>> = Arc::new(Mutex::new(commander_core));
         regulators.push(Regulator::new(
             "Default Mock Commander Core XT [Sensor 0]".to_string(),
             "Default Mock Commander Core XT".to_string(),
             Some(0),
             global_target,
-            commander_core.get_sensor(0, vec![3, 4, 5]),
+            core_dev,
+            "Temp 1".to_string(),
+            vec!["Fan 1".to_string(), "Fan 2".to_string(), "Fan 3".to_string()],
         ));
         initialized_any = true;
     }
+
 
     if !initialized_any {
         error!("No devices could be initialized. Exiting.");
@@ -956,3 +1065,41 @@ fn main() -> Result<()> {
     ratatui::restore();
     app_result
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cooler::{DeviceSnapshot, FakeCoolingDevice};
+
+    #[test]
+
+    fn test_regulator_with_fake_device() {
+        let mut temps = HashMap::new();
+        temps.insert("Water Temp".to_string(), 45.0);
+        let mut rpms = HashMap::new();
+        rpms.insert("Pump Speed".to_string(), 1200);
+        let snap = DeviceSnapshot {
+            temperatures: temps,
+            fan_rpms: rpms,
+        };
+        let fake = FakeCoolingDevice::new(snap);
+        let device: Arc<Mutex<dyn CoolingDevice>> = Arc::new(Mutex::new(fake));
+        let mut regulator = Regulator::new(
+            "Test Regulator".to_string(),
+            "Fake Corsair".to_string(),
+            Some(0),
+            40.0,
+            device.clone(),
+            "Water Temp".to_string(),
+            vec!["Pump Speed".to_string()],
+        );
+
+        regulator.tick(Duration::from_secs(5));
+        assert!(regulator.last_sane_temp == Some(45.0));
+        let mut dev_lock = device.lock().unwrap();
+        let snap = dev_lock.read_snapshot().unwrap();
+        assert!(*snap.fan_rpms.get("Pump Speed").unwrap() > 1200);
+    }
+}
+
+

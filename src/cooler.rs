@@ -1,6 +1,7 @@
 use crate::error::{BuccaneerError, BuccaneerResult};
 use hidapi::{HidApi, HidDevice};
 use log::{debug, error};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::thread;
 use std::time::Duration;
@@ -8,8 +9,105 @@ use std::time::Duration;
 pub const REPORT_LENGTH: usize = 64; // The standard report length for HID devices.
 pub const REPORT_MAX_LENGTH: usize = 128; // Max report length across supported devices (e.g. Commander Core uses 96 bytes).
 
+/// A domain value representing a commanded fan or pump speed percentage.
+///
+/// Invariant: Must strictly satisfy 0 <= value <= 100.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct FanDuty(u8);
+
+impl FanDuty {
+    /// Creates a new FanDuty, enforcing the domain bound invariant (0..=100).
+    pub fn new(percentage: u8) -> BuccaneerResult<Self> {
+        if percentage > 100 {
+            return Err(BuccaneerError::Config(format!(
+                "FanDuty percentage {} exceeds 100% domain bound",
+                percentage
+            )));
+        }
+        Ok(Self(percentage))
+    }
+
+    /// Returns the raw percentage value (0..=100).
+    pub fn value(&self) -> u8 {
+        self.0
+    }
+}
+
+/// An immutable bulk record of all thermal and rotational sensor state
+/// captured from a CoolingDevice at a single point in time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct DeviceSnapshot {
+    /// Temperature readings in Celsius, keyed by sensor channel/label.
+    pub temperatures: HashMap<String, f32>,
+    /// Fan and pump rotational speeds in RPM, keyed by fan channel/label.
+    pub fan_rpms: HashMap<String, u16>,
+}
+
+impl DeviceSnapshot {
+    pub fn format_status(&self) -> String {
+        let mut lines = Vec::new();
+        let mut temps: Vec<_> = self.temperatures.iter().collect();
+        temps.sort_by_key(|(k, _)| (*k).clone());
+        for (k, v) in temps {
+            lines.push(format!("{}: {:.02} °C", k, v));
+        }
+        let mut fans: Vec<_> = self.fan_rpms.iter().collect();
+        fans.sort_by_key(|(k, _)| (*k).clone());
+        for (k, v) in fans {
+            lines.push(format!("{}: {} RPM", k, v));
+        }
+        if lines.is_empty() {
+            "-".to_string()
+        } else {
+            lines.join("\n")
+        }
+    }
+}
+
+/// The domain port (seam) representing a physical or simulated fan controller.
+/// Communicates exclusively via bulk immutable message passing.
+pub trait CoolingDevice: Send {
+    /// Captures an atomic, bulk snapshot of all device temperatures and fan speeds.
+    fn read_snapshot(&mut self) -> BuccaneerResult<DeviceSnapshot>;
+
+    /// Applies bulk fan duty commands across specified device channels in a single transaction.
+    fn apply_duties(&mut self, duties: &HashMap<String, FanDuty>) -> BuccaneerResult<()>;
+}
+
+/// An in-memory, deterministic implementation of `CoolingDevice` used for fast unit testing
+/// and dry-run simulation without physical hardware or byte-level protocol emulation.
+#[derive(Debug, Clone)]
+pub struct FakeCoolingDevice {
+    pub snapshot: DeviceSnapshot,
+    pub applied_duties: HashMap<String, FanDuty>,
+}
+
+impl FakeCoolingDevice {
+    pub fn new(snapshot: DeviceSnapshot) -> Self {
+        Self {
+            snapshot,
+            applied_duties: HashMap::new(),
+        }
+    }
+}
+
+impl CoolingDevice for FakeCoolingDevice {
+    fn read_snapshot(&mut self) -> BuccaneerResult<DeviceSnapshot> {
+        Ok(self.snapshot.clone())
+    }
+
+    fn apply_duties(&mut self, duties: &HashMap<String, FanDuty>) -> BuccaneerResult<()> {
+        for (k, v) in duties {
+            self.applied_duties.insert(k.clone(), *v);
+            // Simulate fan RPM change (e.g. 5000 max RPM at 100%)
+            self.snapshot.fan_rpms.insert(k.clone(), v.value() as u16 * 50);
+        }
+        Ok(())
+    }
+}
 
 /// A trait defining the basic interface for interacting with a cooling device.
+
 pub trait Cooler: Send {
     /// Sets the blocking mode for HID operations on the device.
     ///
@@ -73,38 +171,8 @@ impl Cooler for HidDevice {
     }
 }
 
-/// A trait defining the interface for a sensor capable of providing temperature readings and controlling fan duty.
-pub trait Sensor: Send {
-    /// Retrieves the current temperature reading from the sensor.
-    ///
-    /// # Returns
-    /// A `Result` containing the temperature as an `f32`, or an error string if the reading fails.
-    fn get_temperature(&mut self) -> BuccaneerResult<f32>;
-
-    /// Sets the fan duty cycle (speed) for the associated fans.
-    ///
-    /// # Arguments
-    /// * `duty` - The desired fan duty cycle as a percentage (0-100).
-    ///
-    /// # Returns
-    /// A `Result` indicating success or an error string if the operation fails.
-    fn set_fan_duty(&mut self, duty: u8) -> BuccaneerResult<()>;
-
-    /// Retrieves a formatted status string for the sensor and its associated components (e.g., temperatures, fan speeds).
-    ///
-    /// # Returns
-    /// A `String` containing the status information.
-    fn get_status(&mut self) -> String {
-        "-".to_string()
-    }
-
-    /// Retrieves all temperature measurements available on the device with custom labels.
-    fn get_all_temperatures(&mut self) -> BuccaneerResult<HashMap<String, f32>> {
-        Ok(HashMap::new())
-    }
-}
-
 /// Opens an HID device by its product name.
+
 ///
 /// # Arguments
 /// * `name` - The product string name of the device to open (e.g., "H115i Platinum", "Commander PRO").

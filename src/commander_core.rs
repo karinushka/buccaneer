@@ -4,8 +4,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::cooler::{Cooler, Sensor};
+use crate::cooler::{Cooler, CoolingDevice, DeviceSnapshot, FanDuty};
 use crate::error::{BuccaneerError, BuccaneerResult};
+
+
 
 pub const CORE_REPORT_LENGTH: usize = 96;
 const FAN_COUNT: usize = 6;
@@ -257,17 +259,8 @@ impl<C: Cooler + 'static> CommanderCore<C> {
         })
     }
 
-    /// Creates a `CommanderCoreSensor` instance configured to read temperature from a specific sensor
-    /// and control a specified set of fans.
-    pub fn get_sensor(&self, sensor: u8, fans: Vec<u8>) -> Box<dyn Sensor> {
-        Box::new(CommanderCoreSensor {
-            commander: self.clone(),
-            temp_sensor: sensor,
-            fans,
-        })
-    }
-
     /// Retrieves the current RPM of a specific fan.
+
     pub fn get_fan_speed(&self, fan: u8) -> BuccaneerResult<u16> {
         let mut inner = self.inner.lock().unwrap();
         let speeds = inner.get_cached_speeds()?;
@@ -466,92 +459,24 @@ impl<C: Cooler + 'static> InnerCommanderCore<C> {
     }
 }
 
-/// An implementation of the `Sensor` trait for a Commander Core's temperature sensor and associated fans.
-pub struct CommanderCoreSensor<C: Cooler> {
-    commander: CommanderCore<C>,
-    temp_sensor: u8,
-    fans: Vec<u8>,
-}
-
-impl<C: Cooler + 'static> Sensor for CommanderCoreSensor<C> {
-    fn get_temperature(&mut self) -> BuccaneerResult<f32> {
-        self.commander.get_temperature(self.temp_sensor)
-    }
-
-    fn set_fan_duty(&mut self, duty: u8) -> BuccaneerResult<()> {
-        self.commander.set_fans_duty(&self.fans, duty)
-    }
-
-    fn get_status(&mut self) -> String {
-        let (active_sensors, active_fans, temp_labels, fan_labels, fw_version, has_pump) = {
-            let inner = self.commander.inner.lock().unwrap();
+impl<C: Cooler + 'static> CoolingDevice for CommanderCore<C> {
+    fn read_snapshot(&mut self) -> BuccaneerResult<DeviceSnapshot> {
+        let (active_sensors, active_fans, temp_labels, fan_labels, has_pump) = {
+            let inner = self.inner.lock().unwrap();
             (
                 inner.connected_temps.clone(),
                 inner.connected_fans.clone(),
                 inner.temp_labels.clone(),
                 inner.fan_labels.clone(),
-                inner.fw_version.clone(),
                 inner.has_pump,
             )
         };
 
-        let mut status_lines = Vec::new();
-
+        let mut temperatures = HashMap::new();
         for (idx, &active) in active_sensors.iter().enumerate() {
             if active {
                 let sensor_idx = idx as u8;
-                if let Ok(temp) = self.commander.get_temperature(sensor_idx) {
-                    let default_label = if has_pump && idx == 0 {
-                        "Water Temp".to_string()
-                    } else {
-                        format!("Temp {}", if has_pump { idx } else { idx + 1 })
-                    };
-                    let label = temp_labels
-                        .get(&sensor_idx)
-                        .map(|s| s.as_str())
-                        .unwrap_or(&default_label);
-                    status_lines.push(format!("{}: {:.02} °C", label, temp));
-                }
-            }
-        }
-
-        for (idx, &active) in active_fans.iter().enumerate() {
-            if active {
-                let fan_idx = idx as u8;
-                if let Ok(speed) = self.commander.get_fan_speed(fan_idx) {
-                    let default_label = if has_pump && idx == 0 {
-                        "Pump Speed".to_string()
-                    } else {
-                        format!("Fan {}", if has_pump { idx } else { idx + 1 })
-                    };
-                    let label = fan_labels
-                        .get(&fan_idx)
-                        .map(|s| s.as_str())
-                        .unwrap_or(&default_label);
-                    status_lines.push(format!("{}: {}", label, speed));
-                }
-            }
-        }
-
-        status_lines.push(format!("Fw: {}", fw_version));
-        status_lines.join("\n")
-    }
-
-    fn get_all_temperatures(&mut self) -> BuccaneerResult<HashMap<String, f32>> {
-        let (active_sensors, temp_labels, has_pump) = {
-            let inner = self.commander.inner.lock().unwrap();
-            (
-                inner.connected_temps.clone(),
-                inner.temp_labels.clone(),
-                inner.has_pump,
-            )
-        };
-
-        let mut map = HashMap::new();
-        for (idx, &active) in active_sensors.iter().enumerate() {
-            if active {
-                let sensor_idx = idx as u8;
-                if let Ok(temp) = self.commander.get_temperature(sensor_idx) {
+                if let Ok(temp) = self.get_temperature(sensor_idx) {
                     if temp > 0.0 {
                         let default_label = if has_pump && idx == 0 {
                             "Water Temp".to_string()
@@ -562,16 +487,71 @@ impl<C: Cooler + 'static> Sensor for CommanderCoreSensor<C> {
                             .get(&sensor_idx)
                             .cloned()
                             .unwrap_or(default_label);
-                        map.insert(label, temp);
+                        temperatures.insert(label, temp);
                     }
                 }
             }
         }
-        Ok(map)
+
+        let mut fan_rpms = HashMap::new();
+        for (idx, &active) in active_fans.iter().enumerate() {
+            if active {
+                let fan_idx = idx as u8;
+                if let Ok(speed) = self.get_fan_speed(fan_idx) {
+                    let default_label = if has_pump && idx == 0 {
+                        "Pump Speed".to_string()
+                    } else {
+                        format!("Fan {}", if has_pump { idx } else { idx + 1 })
+                    };
+                    let label = fan_labels
+                        .get(&fan_idx)
+                        .cloned()
+                        .unwrap_or(default_label);
+                    fan_rpms.insert(label, speed);
+                }
+            }
+        }
+
+        Ok(DeviceSnapshot {
+            temperatures,
+            fan_rpms,
+        })
+    }
+
+    fn apply_duties(&mut self, duties: &HashMap<String, FanDuty>) -> BuccaneerResult<()> {
+        let (active_fans, fan_labels, has_pump) = {
+            let inner = self.inner.lock().unwrap();
+            (
+                inner.connected_fans.clone(),
+                inner.fan_labels.clone(),
+                inner.has_pump,
+            )
+        };
+
+        for (idx, &active) in active_fans.iter().enumerate() {
+            if active {
+                let fan_idx = idx as u8;
+                let default_label = if has_pump && idx == 0 {
+                    "Pump Speed".to_string()
+                } else {
+                    format!("Fan {}", if has_pump { idx } else { idx + 1 })
+                };
+                let label = fan_labels
+                    .get(&fan_idx)
+                    .cloned()
+                    .unwrap_or(default_label);
+                let duty_opt = duties.get(&label).or_else(|| duties.get(&format!("{}", fan_idx)));
+                if let Some(duty) = duty_opt {
+                    let _ = self.set_fans_duty(&[fan_idx], duty.value());
+                }
+            }
+        }
+        Ok(())
     }
 }
 
 /// A mock implementation of a Commander Core device for testing.
+
 pub struct MockCommanderCoreDevice {
     response_queue: Vec<Vec<u8>>,
     temp: u16,      // in tenths of a degree, e.g. 350 = 35.0 °C
@@ -769,10 +749,10 @@ mod tests {
     }
 
     #[test]
-    fn test_commander_core_sensor() {
+    fn test_commander_core_snapshot_and_duties() {
         let mut mock_device = MockCommanderCoreDevice::new(380, 60, 40);
         mock_device.fans[0] = 2500; // 50%
-        let commander = CommanderCore::new(
+        let mut commander = CommanderCore::new(
             mock_device,
             "iCUE Commander CORE",
             Some(true),
@@ -781,12 +761,16 @@ mod tests {
         )
         .expect("Failed to init CommanderCore");
 
-        let mut sensor = commander.get_sensor(0, vec![0, 1]);
-        assert_eq!(sensor.get_temperature().unwrap(), 38.0);
-        assert!(sensor.set_fan_duty(80).is_ok());
+        let snap = commander.read_snapshot().unwrap();
+        assert_eq!(*snap.temperatures.get("Water Temp").unwrap(), 38.0);
+        assert_eq!(*snap.fan_rpms.get("Pump Speed").unwrap(), 2500);
 
-        let status = sensor.get_status();
+        let mut duties = HashMap::new();
+        duties.insert("Pump Speed".to_string(), FanDuty::new(80).unwrap());
+        assert!(commander.apply_duties(&duties).is_ok());
+
+        let status = snap.format_status();
         assert!(status.contains("Water Temp: 38.00 °C"));
-        assert!(status.contains("Fw: 1.4.2"));
     }
 }
+

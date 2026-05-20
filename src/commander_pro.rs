@@ -2,8 +2,10 @@ use log::debug;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use crate::cooler::{Cooler, REPORT_LENGTH, Sensor};
+use crate::cooler::{Cooler, CoolingDevice, DeviceSnapshot, FanDuty, REPORT_LENGTH};
 use crate::error::{BuccaneerError, BuccaneerResult};
+
+
 
 #[derive(Debug)]
 #[repr(u8)]
@@ -160,17 +162,8 @@ impl<C: Cooler + 'static> CommanderPro<C> {
         self.inner.lock().unwrap().fans.len()
     }
 
-    /// Creates a `CommanderSensor` instance configured to read temperature from a specific sensor
-    /// and control a specified set of fans.
-    pub fn get_sensor(&self, sensor: u8, fans: Vec<u8>) -> Box<dyn Sensor> {
-        Box::new(CommanderSensor {
-            commander: self.clone(),
-            temp_sensor: sensor,
-            fans,
-        })
-    }
-
     /// Retrieves the current RPM (Revolutions Per Minute) of a specific fan.
+
     pub fn get_fan_speed(&self, fan: u8) -> BuccaneerResult<u16> {
         let mut inner = self.inner.lock().unwrap();
         let fans_len = inner.fans.len();
@@ -233,105 +226,79 @@ impl<C: Cooler> Clone for CommanderPro<C> {
     }
 }
 
-/// An implementation of the `Sensor` trait for a Commander Pro's temperature sensor and associated fans.
-pub struct CommanderSensor<C: Cooler> {
-    commander: CommanderPro<C>,
-    temp_sensor: u8,
-    fans: Vec<u8>,
-}
-
-impl<C: Cooler + 'static> Sensor for CommanderSensor<C> {
-    /// Retrieves the temperature from the Commander Pro sensor this `CommanderSensor` is configured for.
-    fn get_temperature(&mut self) -> BuccaneerResult<f32> {
-        self.commander.get_temperature(self.temp_sensor)
-    }
-
-    /// Sets the fan duty cycle for all fans associated with this `CommanderSensor`.
-    fn set_fan_duty(&mut self, duty: u8) -> BuccaneerResult<()> {
-        self.fans
-            .iter()
-            .map(|fan| self.commander.set_fan_duty(*fan, duty))
-            .collect::<Result<Vec<_>, _>>()
-            .map(|_| ())
-    }
-
-    /// Retrieves a formatted status string for the Commander Pro's temperatures and fan speeds.
-    fn get_status(&mut self) -> String {
-        let (active_sensors, active_fans, temp_labels, fan_labels, fw_version, boot_loader) = {
-            let inner = self.commander.inner.lock().unwrap();
+impl<C: Cooler + 'static> CoolingDevice for CommanderPro<C> {
+    fn read_snapshot(&mut self) -> BuccaneerResult<DeviceSnapshot> {
+        let (active_sensors, active_fans, temp_labels, fan_labels) = {
+            let inner = self.inner.lock().unwrap();
             (
                 inner.sensors.clone(),
                 inner.fans.clone(),
                 inner.temp_labels.clone(),
                 inner.fan_labels.clone(),
-                inner.fw_version.clone(),
-                inner.boot_loader.clone(),
             )
         };
 
-        let mut status_lines = Vec::new();
-
+        let mut temperatures = HashMap::new();
         for (idx, &active) in active_sensors.iter().enumerate() {
             if active {
                 let sensor_idx = idx as u8;
-                if let Ok(temp) = self.commander.get_temperature(sensor_idx) {
-                    let label = temp_labels.get(&sensor_idx).map(|s| s.as_str());
-                    status_lines.push(format!(
-                        "{}: {:.02} °C",
-                        label.unwrap_or(&format!("Temp {}", sensor_idx)),
-                        temp
-                    ));
-                }
-            }
-        }
-
-        for (idx, &mode) in active_fans.iter().enumerate() {
-            if mode != FanMode::Off {
-                let fan_idx = idx as u8;
-                if let Ok(speed) = self.commander.get_fan_speed(fan_idx) {
-                    let label = fan_labels.get(&fan_idx).map(|s| s.as_str());
-                    status_lines.push(format!(
-                        "{}: {}",
-                        label.unwrap_or(&format!("Fan {}", fan_idx)),
-                        speed
-                    ));
-                }
-            }
-        }
-
-        status_lines.push(format!("Fw: {}", fw_version));
-        status_lines.push(format!("Boot: {}", boot_loader));
-
-        status_lines.join("\n")
-    }
-
-    fn get_all_temperatures(&mut self) -> BuccaneerResult<HashMap<String, f32>> {
-        let (active_sensors, temp_labels) = {
-            let inner = self.commander.inner.lock().unwrap();
-            (inner.sensors.clone(), inner.temp_labels.clone())
-        };
-
-        let mut map = HashMap::new();
-        for (idx, &active) in active_sensors.iter().enumerate() {
-            if active {
-                let sensor_idx = idx as u8;
-                if let Ok(temp) = self.commander.get_temperature(sensor_idx) {
-                    // Faulty sensor check: only report if > 0.0
+                if let Ok(temp) = self.get_temperature(sensor_idx) {
                     if temp > 0.0 {
                         let label = temp_labels
                             .get(&sensor_idx)
-                            .map(|s| s.clone())
+                            .cloned()
                             .unwrap_or_else(|| format!("Temp {}", sensor_idx));
-                        map.insert(label, temp);
+                        temperatures.insert(label, temp);
                     }
                 }
             }
         }
-        Ok(map)
+
+        let mut fan_rpms = HashMap::new();
+        for (idx, &mode) in active_fans.iter().enumerate() {
+            if mode != FanMode::Off {
+                let fan_idx = idx as u8;
+                if let Ok(speed) = self.get_fan_speed(fan_idx) {
+                    let label = fan_labels
+                        .get(&fan_idx)
+                        .cloned()
+                        .unwrap_or_else(|| format!("Fan {}", fan_idx));
+                    fan_rpms.insert(label, speed);
+                }
+            }
+        }
+
+        Ok(DeviceSnapshot {
+            temperatures,
+            fan_rpms,
+        })
+    }
+
+    fn apply_duties(&mut self, duties: &HashMap<String, FanDuty>) -> BuccaneerResult<()> {
+        let (active_fans, fan_labels) = {
+            let inner = self.inner.lock().unwrap();
+            (inner.fans.clone(), inner.fan_labels.clone())
+        };
+
+        for (idx, &mode) in active_fans.iter().enumerate() {
+            if mode != FanMode::Off {
+                let fan_idx = idx as u8;
+                let label = fan_labels
+                    .get(&fan_idx)
+                    .cloned()
+                    .unwrap_or_else(|| format!("Fan {}", fan_idx));
+                let duty_opt = duties.get(&label).or_else(|| duties.get(&format!("{}", fan_idx)));
+                if let Some(duty) = duty_opt {
+                    let _ = self.set_fan_duty(fan_idx, duty.value());
+                }
+            }
+        }
+        Ok(())
     }
 }
 
 /// A mock implementation of a Commander Pro device for testing.
+
 pub struct MockCommanderDevice {
     response: Vec<u8>,
     temp: u16,
