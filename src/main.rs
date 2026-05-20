@@ -34,63 +34,21 @@ mod config;
 mod cooler;
 mod error;
 mod hydro_platinum;
+mod regulator;
 
-/// A PID (Proportional-Integral-Derivative) controller for temperature regulation.
-#[derive(Debug)]
-struct PIDController {
-    pub target: f32,
-    previous: f32,
-    error_sum: f32,
 
-    p_value: f32,
-    d_value: f32,
-    i_value: f32,
-}
-
-impl PIDController {
-    /// Creates a new `PIDController` with a specified target temperature.
-    pub fn new(target: f32) -> Self {
-        Self {
-            target,
-            previous: target,
-            error_sum: 0.0,
-
-            p_value: 0.10,
-            d_value: 0.05,
-            i_value: 0.005,
-        }
-    }
-
-    /// Calculates the control output based on the current input and PID parameters.
-    pub fn control<T>(&mut self, input: T, passed: Duration) -> f32
-    where
-        T: Into<f32> + Copy + std::fmt::Debug,
-    {
-        let p = input.into() - self.target;
-        let d = (input.into() - self.previous) / passed.as_secs_f32();
-
-        self.previous = input.into();
-        let result = self.p_value * p + self.d_value * d + self.i_value * self.error_sum;
-        if result > 0.0 && result < 1.0 {
-            self.error_sum += p;
-        }
-        result.clamp(0.0, 1.0)
-    }
-}
-
-/// Manages a single cooling sensor and its associated PID controller on the backend.
+/// Manages a single cooling sensor and its associated thermal regulation engine on the backend.
 struct Regulator {
     name: String,
     device_name: String,
     sensor_index: Option<u8>,
-    controller: PIDController,
+    engine: crate::regulator::ThermalRegulator,
     temp_history: Vec<(f64, f64)>,
     fan_history: Vec<u64>,
     device: Arc<Mutex<dyn CoolingDevice>>,
-    sensor_label: String,
     fan_labels: Vec<String>,
-    last_sane_temp: Option<f32>,
 }
+
 
 impl Regulator {
     /// Creates a new `Regulator` instance.
@@ -103,18 +61,35 @@ impl Regulator {
         sensor_label: String,
         fan_labels: Vec<String>,
     ) -> Self {
+        let config = crate::regulator::RegulatorConfig {
+            name: name.clone(),
+            sensors: crate::regulator::SensorWeighting::Single(sensor_label.clone()),
+            strategy: crate::regulator::RegulationStrategy::Pid {
+                kp: 8.0,
+                ki: 0.4,
+                kd: 4.0,
+                setpoint: target,
+                max_integral: 50.0,
+            },
+            speed_floor: FanDuty::new(20).unwrap(),
+            fail_safe_duty: FanDuty::new(100).unwrap(),
+
+            sensor_timeout: Duration::from_secs(10),
+            max_tick_delta: Duration::from_secs(30),
+            max_slew_rate_per_sec: None,
+        };
+        let engine = crate::regulator::ThermalRegulator::new(config).expect("Valid default config");
         Self {
             name,
             device_name,
             sensor_index,
-            controller: PIDController::new(target),
+            engine,
             temp_history: vec![],
             fan_history: vec![],
             device,
-            sensor_label,
             fan_labels,
-            last_sane_temp: None,
         }
+
     }
 
     /// Updates the regulator's state, calculates new fan duty, and records historical data.
@@ -123,81 +98,24 @@ impl Regulator {
 
         let last = self.temp_history.last().unwrap_or(&(0.0, 0.0)).0;
 
-        let temp_reading = {
-            let mut dev = self.device.lock().unwrap();
-            match dev.read_snapshot() {
-                Ok(snap) => {
-                    let temp_opt = snap
-                        .temperatures
-                        .get(&self.sensor_label)
-                        .or_else(|| {
-                            if let Some(idx) = self.sensor_index {
-                                snap.temperatures.get(&format!("{}", idx))
-                            } else {
-                                None
-                            }
-                        })
-                        .or_else(|| snap.temperatures.values().next())
-                        .copied();
-                    temp_opt.ok_or_else(|| {
-                        crate::error::BuccaneerError::Protocol(
-                            "Sensor not found in snapshot".to_string(),
-                        )
-                    })
-                }
-                Err(e) => Err(e),
+        let snap = match self.device.lock().unwrap().read_snapshot() {
+            Ok(s) => s,
+            Err(e) => {
+                warn!("Failed to read snapshot from {}: {}", self.device_name, e);
+                crate::cooler::DeviceSnapshot::default()
             }
         };
 
-        let temp = match temp_reading {
-            Ok(t) if t > 0.0 => {
-                self.last_sane_temp = Some(t);
-                t
-            }
-            Ok(t) => {
-                if let Some(cached) = self.last_sane_temp {
-                    warn!(
-                        "Insane temperature reading ({:.2}°C). Using cached value: {:.2}°C",
-                        t, cached
-                    );
-                    cached
-                } else {
-                    error!(
-                        "Insane temperature reading ({:.2}°C) and no cached value available. Falling back to target: {:.2}°C",
-                        t, self.controller.target
-                    );
-                    self.controller.target
-                }
-            }
-            Err(err) => {
-                if let Some(cached) = self.last_sane_temp {
-                    warn!(
-                        "Failed to read temperature ({}). Using cached value: {:.2}°C",
-                        err, cached
-                    );
-                    cached
-                } else {
-                    error!(
-                        "Failed to read temperature ({}) and no cached value available. Falling back to target: {:.2}°C",
-                        err, self.controller.target
-                    );
-                    self.controller.target
-                }
-            }
-        };
-
-        // Always run the fans at 20% base speed.
-        let fan_duty = ((0.2 + 0.8 * self.controller.control(temp, elapsed)) * 100.0) as u8;
+        let step = self.engine.step(&snap, elapsed);
+        let fan_duty = step.duty.value() as u8;
         let last_fan_duty = *self.fan_history.last().unwrap_or(&20) as u8;
         if last_fan_duty != fan_duty {
-            if let Ok(duty_val) = FanDuty::new(fan_duty) {
-                let mut duties = HashMap::new();
-                for label in &self.fan_labels {
-                    duties.insert(label.clone(), duty_val);
-                }
-                if let Err(err) = self.device.lock().unwrap().apply_duties(&duties) {
-                    error!("Failed to set fan duty: {}", err);
-                }
+            let mut duties = HashMap::new();
+            for label in &self.fan_labels {
+                duties.insert(label.clone(), step.duty);
+            }
+            if let Err(err) = self.device.lock().unwrap().apply_duties(&duties) {
+                error!("Failed to set fan duty on {}: {}", self.device_name, err);
             }
         }
 
@@ -205,11 +123,13 @@ impl Regulator {
             self.temp_history.remove(0);
             self.fan_history.remove(0);
         }
+        let temp_val = step.effective_temp.unwrap_or(0.0);
         self.temp_history
-            .push((last + 1000.0 * elapsed.as_secs_f64(), temp as f64));
+            .push((last + 1000.0 * elapsed.as_secs_f64(), temp_val as f64));
         self.fan_history.push(fan_duty as u64);
     }
 }
+
 
 
 /// Snapshot state for a single regulator sent to the TUI.
@@ -411,8 +331,9 @@ fn backend_loop(
                 RegulatorState {
                     name: r.name.clone(),
                     device_name: r.device_name.clone(),
-                    target: r.controller.target,
+                    target: r.engine.target_temp(),
                     temp_history: r.temp_history.clone(),
+
                     fan_history: r.fan_history.clone(),
                     status_text,
                     all_temperatures: all_temps,
@@ -439,10 +360,11 @@ fn backend_loop(
                     target,
                 } => {
                     if regulator_idx < regulators.len() {
-                        regulators[regulator_idx].controller.target = target;
+                        regulators[regulator_idx].engine.set_target_temp(target);
                         current_app_state.regulators[regulator_idx].target = target;
                         state_changed = true;
                     }
+
                 }
                 BackendCommand::ReloadConfig(new_config) => {
                     let delta_val = cli_delta_override.or(new_config.delta).unwrap_or(5);
@@ -483,9 +405,10 @@ fn backend_loop(
                                     cli_target_override.or(reg_cfg.and_then(|r| r.target)).unwrap_or(global_target)
                                 }
                             };
-                            regulator.controller.target = target_val;
+                            regulator.engine.set_target_temp(target_val);
                             current_app_state.regulators[idx].target = target_val;
                             log::info!("Reloaded target temperature for {}: {:.2}°C", regulator.name, target_val);
+
                         }
                     }
                     state_changed = true;
@@ -525,8 +448,9 @@ fn backend_loop(
                         RegulatorState {
                             name: r.name.clone(),
                             device_name: r.device_name.clone(),
-                            target: r.controller.target,
+                            target: r.engine.target_temp(),
                             temp_history: r.temp_history.clone(),
+
                             fan_history: r.fan_history.clone(),
                             status_text,
                             all_temperatures: all_temps,
@@ -1095,8 +1019,9 @@ mod tests {
         );
 
         regulator.tick(Duration::from_secs(5));
-        assert!(regulator.last_sane_temp == Some(45.0));
+        assert_eq!(regulator.temp_history.last().unwrap().1, 45.0);
         let mut dev_lock = device.lock().unwrap();
+
         let snap = dev_lock.read_snapshot().unwrap();
         assert!(*snap.fan_rpms.get("Pump Speed").unwrap() > 1200);
     }
