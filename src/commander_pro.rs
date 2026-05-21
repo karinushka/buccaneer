@@ -2,7 +2,7 @@ use log::debug;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use crate::cooler::{Cooler, Sensor, REPORT_LENGTH};
+use crate::cooler::{Cooler, REPORT_LENGTH, Sensor};
 use crate::error::{BuccaneerError, BuccaneerResult};
 
 #[derive(Debug)]
@@ -29,7 +29,12 @@ impl TryFrom<u8> for Command {
             0x20 => Command::GetFanModes,
             0x21 => Command::GetFanRpm,
             0x23 => Command::SetFanDuty,
-            _ => return Err(BuccaneerError::Protocol(format!("Invalid command byte: {:02x}", value))),
+            _ => {
+                return Err(BuccaneerError::Protocol(format!(
+                    "Invalid command byte: {:02x}",
+                    value
+                )));
+            }
         })
     }
 }
@@ -222,7 +227,9 @@ impl<C: Cooler + 'static> CommanderPro<C> {
 // Clone is safe and cheap for CommanderPro since it only copies the Arc pointer.
 impl<C: Cooler> Clone for CommanderPro<C> {
     fn clone(&self) -> Self {
-        CommanderPro { inner: self.inner.clone() }
+        CommanderPro {
+            inner: self.inner.clone(),
+        }
     }
 }
 
@@ -362,7 +369,10 @@ impl Cooler for MockCommanderDevice {
                 let fan = data[2] as usize;
                 let duty = data[3];
                 if duty > 100 {
-                    return Err(BuccaneerError::Protocol(format!("Invalid duty cycle: {}", duty)));
+                    return Err(BuccaneerError::Protocol(format!(
+                        "Invalid duty cycle: {}",
+                        duty
+                    )));
                 }
                 if fan >= self.fans.len() {
                     return Err(BuccaneerError::IndexOutOfBounds {

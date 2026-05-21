@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::iter::Cycle;
 use std::ops::RangeInclusive;
 
-use crate::cooler::{Cooler, Sensor, REPORT_LENGTH};
+use crate::cooler::{Cooler, REPORT_LENGTH, Sensor};
 use crate::error::{BuccaneerError, BuccaneerResult};
 
 const WRITE_PREFIX: u8 = 0x3f;
@@ -134,7 +134,9 @@ impl<C: Cooler + 'static> Sensor for HydroPlatinum<C> {
     fn get_temperature(&mut self) -> BuccaneerResult<f32> {
         let out = self.send_command(CMD_GET_STATUS, None)?;
         if out.is_empty() {
-            return Err(BuccaneerError::Protocol("Empty status response".to_string()));
+            return Err(BuccaneerError::Protocol(
+                "Empty status response".to_string(),
+            ));
         }
         self.temperature = out[8] as u16 * 100 + out[7] as u16 * 100 / 255;
 
@@ -177,10 +179,26 @@ impl<C: Cooler + 'static> Sensor for HydroPlatinum<C> {
 
     /// Retrieves a formatted status string for the Hydro Platinum.
     fn get_status(&mut self) -> String {
-        let temp_label = self.temp_labels.get("temp").map(|s| s.as_str()).unwrap_or("Liquid");
-        let fan1_label = self.fan_labels.get("fan1").map(|s| s.as_str()).unwrap_or("Top Fan");
-        let fan2_label = self.fan_labels.get("fan2").map(|s| s.as_str()).unwrap_or("Bottom Fan");
-        let pump_label = self.fan_labels.get("pump").map(|s| s.as_str()).unwrap_or("Pump");
+        let temp_label = self
+            .temp_labels
+            .get("temp")
+            .map(|s| s.as_str())
+            .unwrap_or("Liquid");
+        let fan1_label = self
+            .fan_labels
+            .get("fan1")
+            .map(|s| s.as_str())
+            .unwrap_or("Top Fan");
+        let fan2_label = self
+            .fan_labels
+            .get("fan2")
+            .map(|s| s.as_str())
+            .unwrap_or("Bottom Fan");
+        let pump_label = self
+            .fan_labels
+            .get("pump")
+            .map(|s| s.as_str())
+            .unwrap_or("Pump");
 
         format!(
             r#"{}: {:.02} °C
@@ -266,7 +284,12 @@ impl Cooler for MockHydroDevice {
                 }
                 vec![]
             }
-            _ => return Err(BuccaneerError::Protocol(format!("unknown command: {:?}", data[3]))),
+            _ => {
+                return Err(BuccaneerError::Protocol(format!(
+                    "unknown command: {:?}",
+                    data[3]
+                )));
+            }
         };
         Ok(())
     }

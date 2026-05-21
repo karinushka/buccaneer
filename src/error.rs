@@ -15,7 +15,11 @@ pub enum BuccaneerError {
     CrcMismatch { expected: u8, actual: u8 },
 
     #[error("Invalid {name} index: {index} (available: {len})")]
-    IndexOutOfBounds { name: &'static str, index: usize, len: usize },
+    IndexOutOfBounds {
+        name: &'static str,
+        index: usize,
+        len: usize,
+    },
 
     #[error("Configuration error: {0}")]
     Config(String),

@@ -7,7 +7,7 @@ use std::time::Duration;
 pub const REPORT_LENGTH: usize = 64; // The standard report length for HID devices.
 
 /// A trait defining the basic interface for interacting with a cooling device.
-pub trait Cooler {
+pub trait Cooler: Send {
     /// Sets the blocking mode for HID operations on the device.
     ///
     /// # Arguments
@@ -71,7 +71,7 @@ impl Cooler for HidDevice {
 }
 
 /// A trait defining the interface for a sensor capable of providing temperature readings and controlling fan duty.
-pub trait Sensor {
+pub trait Sensor: Send {
     /// Retrieves the current temperature reading from the sensor.
     ///
     /// # Returns
@@ -176,7 +176,10 @@ impl Cooler for MockCooler {
             self.response = resp.clone();
             Ok(())
         } else {
-            Err(BuccaneerError::Protocol(format!("unknown command: {:?}", data[1])))
+            Err(BuccaneerError::Protocol(format!(
+                "unknown command: {:?}",
+                data[1]
+            )))
         }
     }
 }
