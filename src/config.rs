@@ -9,6 +9,30 @@ pub struct Config {
     pub delta: Option<u8>,
     pub target: Option<f32>,
     pub devices: Vec<DeviceConfig>,
+    #[serde(default)]
+    pub metrics: MetricsConfig,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct MetricsConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_port")]
+    pub port: u16,
+}
+
+impl Default for MetricsConfig {
+    fn default() -> Self {
+        Self { enabled: true, port: 9940 }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_port() -> u16 {
+    9940
 }
 
 #[derive(Debug, Deserialize, Clone)]

@@ -2,6 +2,7 @@ use std::{
     collections::HashMap,
     io::Result,
     sync::mpsc::{self, Receiver, Sender},
+    sync::{Arc, RwLock},
     thread,
     time::{Duration, Instant},
 };
@@ -263,6 +264,64 @@ fn render_temp_graph(frame: &mut Frame, rect: Rect, state: &RegulatorState) {
     frame.render_widget(chart, rect);
 }
 
+// --- Prometheus HTTP Metrics Server (Exposition) ---
+
+fn run_metrics_server(port: u16, shared_state: Arc<RwLock<Option<AppState>>>) {
+    let server_addr = format!("0.0.0.0:{}", port);
+    let server = match tiny_http::Server::http(&server_addr) {
+        Ok(srv) => srv,
+        Err(err) => {
+            error!("Failed to start Prometheus HTTP metrics server on {}: {}", server_addr, err);
+            return;
+        }
+    };
+    log::info!("Prometheus metrics server listening on http://{}", server_addr);
+
+    for request in server.incoming_requests() {
+        if request.url() == "/metrics" {
+            let state_lock = shared_state.read().unwrap();
+            if let Some(ref state) = *state_lock {
+                let body = format_prometheus_metrics(state);
+                let response = tiny_http::Response::from_string(body)
+                    .with_header(tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"text/plain; version=0.0.4"[..]).unwrap());
+                let _ = request.respond(response);
+            } else {
+                let _ = request.respond(tiny_http::Response::from_string("No metrics cached yet").with_status_code(503));
+            }
+        } else {
+            let _ = request.respond(tiny_http::Response::from_string("Not Found").with_status_code(404));
+        }
+    }
+}
+
+fn format_prometheus_metrics(state: &AppState) -> String {
+    let mut out = String::new();
+
+    out.push_str("# HELP buccaneer_temperature_celsius Current temperature reading in Celsius\n");
+    out.push_str("# TYPE buccaneer_temperature_celsius gauge\n");
+    for reg in &state.regulators {
+        if let Some(last_temp) = reg.temp_history.last() {
+            out.push_str(&format!(
+                "buccaneer_temperature_celsius{{device=\"{}\"}} {:.2}\n",
+                reg.name, last_temp.1
+            ));
+        }
+    }
+
+    out.push_str("\n# HELP buccaneer_fan_duty_percent Current fan duty cycle in percent\n");
+    out.push_str("# TYPE buccaneer_fan_duty_percent gauge\n");
+    for reg in &state.regulators {
+        if let Some(last_duty) = reg.fan_history.last() {
+            out.push_str(&format!(
+                "buccaneer_fan_duty_percent{{device=\"{}\"}} {}\n",
+                reg.name, last_duty
+            ));
+        }
+    }
+
+    out
+}
+
 // --- Loop Implementations ---
 
 fn backend_loop(
@@ -270,6 +329,7 @@ fn backend_loop(
     delta: u8,
     command_rx: Receiver<BackendCommand>,
     state_tx: Sender<AppState>,
+    shared_state: Arc<RwLock<Option<AppState>>>,
 ) {
     let tick_rate = Duration::from_secs(delta as u64);
     let mut last_tick = Instant::now();
@@ -287,6 +347,12 @@ fn backend_loop(
             })
             .collect(),
     };
+    
+    // Write to shared state lock immediately
+    {
+        let mut lock = shared_state.write().unwrap();
+        *lock = Some(initial_state.clone());
+    }
     let _ = state_tx.send(initial_state);
 
     loop {
@@ -326,6 +392,13 @@ fn backend_loop(
                     })
                     .collect(),
             };
+
+            // Write to shared state lock for Prometheus server
+            {
+                let mut lock = shared_state.write().unwrap();
+                *lock = Some(app_state.clone());
+            }
+
             if state_tx.send(app_state).is_err() {
                 // Frontend disconnected, shutdown backend
                 return;
@@ -603,9 +676,22 @@ fn main() -> Result<()> {
     let (command_tx, command_rx) = mpsc::channel();
     let (state_tx, state_rx) = mpsc::channel();
 
+    // Create shared state for HTTP server
+    let shared_state = Arc::new(RwLock::new(None));
+
+    // Spawn metrics server if enabled in config
+    if config.metrics.enabled {
+        let metrics_state = shared_state.clone();
+        let port = config.metrics.port;
+        thread::spawn(move || {
+            run_metrics_server(port, metrics_state);
+        });
+    }
+
     // Spawn hardware controller backend thread
+    let backend_state = shared_state.clone();
     thread::spawn(move || {
-        backend_loop(regulators, delta, command_rx, state_tx);
+        backend_loop(regulators, delta, command_rx, state_tx, backend_state);
     });
 
     // Initialize ratatui and run real-time TUI event loop on main thread
