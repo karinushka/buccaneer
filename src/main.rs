@@ -13,6 +13,7 @@ use cooler::Sensor;
 use env_logger::Env;
 use hydro_platinum::{HydroPlatinum, MockHydroDevice};
 use log::{error, warn};
+use notify::{EventKind, RecursiveMode, Watcher};
 use ratatui::{
     DefaultTerminal, Frame,
     crossterm::event::{self, Event, KeyCode},
@@ -74,6 +75,8 @@ impl PIDController {
 /// Manages a single cooling sensor and its associated PID controller on the backend.
 struct Regulator {
     name: String,
+    device_name: String,
+    sensor_index: Option<u8>,
     controller: PIDController,
     temp_history: Vec<(f64, f64)>,
     fan_history: Vec<u64>,
@@ -83,9 +86,17 @@ struct Regulator {
 
 impl Regulator {
     /// Creates a new `Regulator` instance.
-    pub fn new(name: String, target: f32, sensor: Box<dyn Sensor>) -> Self {
+    pub fn new(
+        name: String,
+        device_name: String,
+        sensor_index: Option<u8>,
+        target: f32,
+        sensor: Box<dyn Sensor>,
+    ) -> Self {
         Self {
             name,
+            device_name,
+            sensor_index,
             controller: PIDController::new(target),
             temp_history: vec![],
             fan_history: vec![],
@@ -176,6 +187,7 @@ struct AppState {
 /// Controls sent from TUI to the hardware controller backend.
 enum BackendCommand {
     SetTarget { regulator_idx: usize, target: f32 },
+    ReloadConfig(config::Config),
     Quit,
 }
 
@@ -330,8 +342,10 @@ fn backend_loop(
     command_rx: Receiver<BackendCommand>,
     state_tx: Sender<AppState>,
     shared_state: Arc<RwLock<Option<AppState>>>,
+    cli_target_override: Option<f32>,
+    cli_delta_override: Option<u8>,
 ) {
-    let tick_rate = Duration::from_secs(delta as u64);
+    let mut tick_rate = Duration::from_secs(cli_delta_override.unwrap_or(delta) as u64);
     let mut last_tick = Instant::now();
 
     // Broadcast initial state snapshot immediately so TUI draws immediately
@@ -356,7 +370,7 @@ fn backend_loop(
     let _ = state_tx.send(initial_state);
 
     loop {
-        // 1. Non-blocking check for incoming user commands from TUI
+        // 1. Non-blocking check for incoming user commands from TUI or Config Watcher
         while let Ok(cmd) = command_rx.try_recv() {
             match cmd {
                 BackendCommand::SetTarget {
@@ -365,6 +379,40 @@ fn backend_loop(
                 } => {
                     if regulator_idx < regulators.len() {
                         regulators[regulator_idx].controller.target = target;
+                    }
+                }
+                BackendCommand::ReloadConfig(new_config) => {
+                    let delta_val = cli_delta_override.or(new_config.delta).unwrap_or(5);
+                    tick_rate = Duration::from_secs(delta_val as u64);
+                    
+                    let global_target = cli_target_override.or(new_config.target).unwrap_or(42.0);
+                    
+                    for regulator in &mut regulators {
+                        if let Some(device_cfg) = new_config.devices.iter().find(|d| match d {
+                            config::DeviceConfig::HydroPlatinum { name, .. } => name == &regulator.device_name,
+                            config::DeviceConfig::CommanderPro { name, .. } => name == &regulator.device_name,
+                            config::DeviceConfig::MockHydro { name, .. } => name == &regulator.device_name,
+                            config::DeviceConfig::MockCommander { name, .. } => name == &regulator.device_name,
+                        }) {
+                            let target_val = match device_cfg {
+                                config::DeviceConfig::HydroPlatinum { target, .. } => {
+                                    cli_target_override.or(*target).unwrap_or(global_target)
+                                }
+                                config::DeviceConfig::MockHydro { target, .. } => {
+                                    cli_target_override.or(*target).unwrap_or(global_target)
+                                }
+                                config::DeviceConfig::CommanderPro { regulators, .. } => {
+                                    let reg_cfg = regulators.iter().find(|r| Some(r.sensor) == regulator.sensor_index);
+                                    cli_target_override.or(reg_cfg.and_then(|r| r.target)).unwrap_or(global_target)
+                                }
+                                config::DeviceConfig::MockCommander { regulators, .. } => {
+                                    let reg_cfg = regulators.iter().find(|r| Some(r.sensor) == regulator.sensor_index);
+                                    cli_target_override.or(reg_cfg.and_then(|r| r.target)).unwrap_or(global_target)
+                                }
+                            };
+                            regulator.controller.target = target_val;
+                            log::info!("Reloaded target temperature for {}: {:.2}°C", regulator.name, target_val);
+                        }
                     }
                 }
                 BackendCommand::Quit => return,
@@ -406,6 +454,57 @@ fn backend_loop(
         }
 
         thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn watch_config_thread(
+    config_path: String,
+    command_tx: Sender<BackendCommand>,
+) {
+    let path = std::path::Path::new(&config_path);
+    let parent_dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let filename = path.file_name().unwrap_or_default().to_os_string();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    
+    let mut watcher = match notify::recommended_watcher(tx) {
+        Ok(w) => w,
+        Err(err) => {
+            log::error!("Failed to create OS file watcher: {}", err);
+            return;
+        }
+    };
+
+    if let Err(err) = watcher.watch(parent_dir, RecursiveMode::NonRecursive) {
+        log::error!("Failed to start watching parent directory: {}", err);
+        return;
+    }
+
+    log::info!("OS File Watcher active on parent directory: {:?}", parent_dir);
+
+    for res in rx {
+        match res {
+            Ok(event) => {
+                let is_config_file = event.paths.iter().any(|p| p.file_name().unwrap_or_default() == filename);
+                
+                if is_config_file && matches!(event.kind, EventKind::Modify(_) | EventKind::Create(_)) {
+                    log::info!("Config file modified (detected via OS events). Reloading...");
+                    
+                    // Wait for the filesystem to completely flush the write to disk
+                    thread::sleep(Duration::from_millis(100));
+                    
+                    match config::Config::load_from_file(&config_path) {
+                        Ok(new_config) => {
+                            let _ = command_tx.send(BackendCommand::ReloadConfig(new_config));
+                        }
+                        Err(err) => {
+                            log::error!("Failed to reload config: {}", err);
+                        }
+                    }
+                }
+            }
+            Err(err) => log::error!("File watch error: {}", err),
+        }
     }
 }
 
@@ -529,6 +628,9 @@ fn main() -> Result<()> {
         .or(config.delta)
         .unwrap_or(5);
 
+    let cli_target_override = matches.get_one::<u8>("target").map(|t| *t as f32);
+    let cli_delta_override = matches.get_one::<u8>("delta").copied();
+
     let mut regulators = Vec::new();
     let mut initialized_any = false;
 
@@ -550,6 +652,8 @@ fn main() -> Result<()> {
                     Ok(platinum) => {
                         regulators.push(Regulator::new(
                             name.clone(),
+                            name.clone(),
+                            None,
                             target_val,
                             Box::new(platinum),
                         ));
@@ -579,6 +683,8 @@ fn main() -> Result<()> {
                             // Custom names for sub-regulators!
                             regulators.push(Regulator::new(
                                 format!("{} [Sensor {}]", name, reg_cfg.sensor),
+                                name.clone(),
+                                Some(reg_cfg.sensor),
                                 target_val,
                                 sensor,
                             ));
@@ -605,6 +711,8 @@ fn main() -> Result<()> {
                     Ok(platinum) => {
                         regulators.push(Regulator::new(
                             name.clone(),
+                            name.clone(),
+                            None,
                             target_val,
                             Box::new(platinum),
                         ));
@@ -632,6 +740,8 @@ fn main() -> Result<()> {
                             let sensor = commander.get_sensor(reg_cfg.sensor, reg_cfg.fans);
                             regulators.push(Regulator::new(
                                 format!("{} [Sensor {}]", name, reg_cfg.sensor),
+                                name.clone(),
+                                Some(reg_cfg.sensor),
                                 target_val,
                                 sensor,
                             ));
@@ -652,6 +762,8 @@ fn main() -> Result<()> {
         let hydro = HydroPlatinum::new(mock_hydro_device, HashMap::new(), HashMap::new()).unwrap();
         regulators.push(Regulator::new(
             "Default Mock Hydro".to_string(),
+            "Default Mock Hydro".to_string(),
+            None,
             global_target,
             Box::new(hydro),
         ));
@@ -661,6 +773,8 @@ fn main() -> Result<()> {
             CommanderPro::new(mock_commander_device, HashMap::new(), HashMap::new()).unwrap();
         regulators.push(Regulator::new(
             "Default Mock Commander [Sensor 1]".to_string(),
+            "Default Mock Commander".to_string(),
+            Some(1),
             global_target,
             commander.get_sensor(1, vec![0, 1, 2]),
         ));
@@ -688,10 +802,25 @@ fn main() -> Result<()> {
         });
     }
 
+    // Spawn config file watcher thread
+    let config_watcher_path = config_path.clone();
+    let watcher_command_tx = command_tx.clone();
+    thread::spawn(move || {
+        watch_config_thread(config_watcher_path, watcher_command_tx);
+    });
+
     // Spawn hardware controller backend thread
     let backend_state = shared_state.clone();
     thread::spawn(move || {
-        backend_loop(regulators, delta, command_rx, state_tx, backend_state);
+        backend_loop(
+            regulators,
+            delta,
+            command_rx,
+            state_tx,
+            backend_state,
+            cli_target_override,
+            cli_delta_override,
+        );
     });
 
     // Initialize ratatui and run real-time TUI event loop on main thread
