@@ -1,6 +1,7 @@
 use crate::error::{BuccaneerError, BuccaneerResult};
 use hidapi::{HidApi, HidDevice};
 use log::{debug, error};
+use std::collections::HashMap;
 use std::thread;
 use std::time::Duration;
 
@@ -93,6 +94,11 @@ pub trait Sensor: Send {
     /// A `String` containing the status information.
     fn get_status(&mut self) -> String {
         "-".to_string()
+    }
+
+    /// Retrieves all temperature measurements available on the device with custom labels.
+    fn get_all_temperatures(&mut self) -> BuccaneerResult<HashMap<String, f32>> {
+        Ok(HashMap::new())
     }
 }
 

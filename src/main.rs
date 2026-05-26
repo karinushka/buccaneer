@@ -172,10 +172,12 @@ impl Regulator {
 #[derive(Clone, Debug)]
 struct RegulatorState {
     pub name: String,
+    pub device_name: String,
     pub target: f32,
     pub temp_history: Vec<(f64, f64)>,
     pub fan_history: Vec<u64>,
     pub status_text: String,
+    pub all_temperatures: HashMap<String, f32>,
 }
 
 /// Full application snapshot state sent to the TUI.
@@ -308,15 +310,20 @@ fn run_metrics_server(port: u16, shared_state: Arc<RwLock<Option<AppState>>>) {
 
 fn format_prometheus_metrics(state: &AppState) -> String {
     let mut out = String::new();
+    let mut exported_temps = std::collections::HashSet::new();
 
     out.push_str("# HELP buccaneer_temperature_celsius Current temperature reading in Celsius\n");
     out.push_str("# TYPE buccaneer_temperature_celsius gauge\n");
     for reg in &state.regulators {
-        if let Some(last_temp) = reg.temp_history.last() {
-            out.push_str(&format!(
-                "buccaneer_temperature_celsius{{device=\"{}\"}} {:.2}\n",
-                reg.name, last_temp.1
-            ));
+        for (sensor_label, &temp) in &reg.all_temperatures {
+            let metric_key = format!("{}-{}", reg.device_name, sensor_label);
+            if !exported_temps.contains(&metric_key) {
+                exported_temps.insert(metric_key);
+                out.push_str(&format!(
+                    "buccaneer_temperature_celsius{{device=\"{}\",sensor=\"{}\"}} {:.2}\n",
+                    reg.device_name, sensor_label, temp
+                ));
+            }
         }
     }
 
@@ -352,12 +359,17 @@ fn backend_loop(
     let initial_state = AppState {
         regulators: regulators
             .iter_mut()
-            .map(|r| RegulatorState {
-                name: r.name.clone(),
-                target: r.controller.target,
-                temp_history: r.temp_history.clone(),
-                fan_history: r.fan_history.clone(),
-                status_text: r.sensor.get_status(),
+            .map(|r| {
+                let all_temps = r.sensor.get_all_temperatures().unwrap_or_default();
+                RegulatorState {
+                    name: r.name.clone(),
+                    device_name: r.device_name.clone(),
+                    target: r.controller.target,
+                    temp_history: r.temp_history.clone(),
+                    fan_history: r.fan_history.clone(),
+                    status_text: r.sensor.get_status(),
+                    all_temperatures: all_temps,
+                }
             })
             .collect(),
     };
@@ -431,12 +443,17 @@ fn backend_loop(
             let app_state = AppState {
                 regulators: regulators
                     .iter_mut()
-                    .map(|r| RegulatorState {
-                        name: r.name.clone(),
-                        target: r.controller.target,
-                        temp_history: r.temp_history.clone(),
-                        fan_history: r.fan_history.clone(),
-                        status_text: r.sensor.get_status(),
+                    .map(|r| {
+                        let all_temps = r.sensor.get_all_temperatures().unwrap_or_default();
+                        RegulatorState {
+                            name: r.name.clone(),
+                            device_name: r.device_name.clone(),
+                            target: r.controller.target,
+                            temp_history: r.temp_history.clone(),
+                            fan_history: r.fan_history.clone(),
+                            status_text: r.sensor.get_status(),
+                            all_temperatures: all_temps,
+                        }
                     })
                     .collect(),
             };

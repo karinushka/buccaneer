@@ -215,6 +215,20 @@ impl<C: Cooler + 'static> Sensor for HydroPlatinum<C> {
             self.fan_speed[2],
         )
     }
+
+    fn get_all_temperatures(&mut self) -> BuccaneerResult<HashMap<String, f32>> {
+        let mut map = HashMap::new();
+        let temp_label = self
+            .temp_labels
+            .get("temp")
+            .map(|s| s.clone())
+            .unwrap_or_else(|| "Liquid".to_string());
+        let temp = self.temperature as f32 / 100.0;
+        if temp > 0.0 {
+            map.insert(temp_label, temp);
+        }
+        Ok(map)
+    }
 }
 
 pub struct MockHydroDevice {

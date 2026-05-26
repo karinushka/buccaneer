@@ -304,6 +304,31 @@ impl<C: Cooler + 'static> Sensor for CommanderSensor<C> {
 
         status_lines.join("\n")
     }
+
+    fn get_all_temperatures(&mut self) -> BuccaneerResult<HashMap<String, f32>> {
+        let (active_sensors, temp_labels) = {
+            let inner = self.commander.inner.lock().unwrap();
+            (inner.sensors.clone(), inner.temp_labels.clone())
+        };
+
+        let mut map = HashMap::new();
+        for (idx, &active) in active_sensors.iter().enumerate() {
+            if active {
+                let sensor_idx = idx as u8;
+                if let Ok(temp) = self.commander.get_temperature(sensor_idx) {
+                    // Faulty sensor check: only report if > 0.0
+                    if temp > 0.0 {
+                        let label = temp_labels
+                            .get(&sensor_idx)
+                            .map(|s| s.clone())
+                            .unwrap_or_else(|| format!("Temp {}", sensor_idx));
+                        map.insert(label, temp);
+                    }
+                }
+            }
+        }
+        Ok(map)
+    }
 }
 
 /// A mock implementation of a Commander Pro device for testing.
