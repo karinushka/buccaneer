@@ -163,16 +163,17 @@ impl ThermalDaemon {
         };
 
         // Helper to format regulator state for AppState
-        let format_regulator_state = |r: &Regulator, global_snap: &crate::cooler::DeviceSnapshot, status_text: String| -> RegulatorState {
+        let format_regulator_state = |r: &Regulator, global_snap: &crate::cooler::DeviceSnapshot, engine_status: String| -> RegulatorState {
             let mut all_temps = HashMap::new();
             for sensor in &r.sensors {
                 if let Some(&temp) = global_snap.temperatures.get(sensor) {
                     all_temps.insert(sensor.clone(), temp);
                 }
             }
+            let status_text = format_loop_status(r, global_snap, &engine_status);
             RegulatorState {
                 name: r.name.clone(),
-                device_name: "Grid".to_string(), // Decoupled loops use "Grid"
+                device_name: "Grid".to_string(),
                 target: r.engine.target_temp(),
                 temp_history: r.temp_history.clone(),
                 fan_history: r.fan_history.clone(),
@@ -180,6 +181,7 @@ impl ThermalDaemon {
                 all_temperatures: all_temps,
             }
         };
+
 
         // Broadcast initial state
         let global_snap = get_global_snapshot(&devices);
@@ -312,15 +314,95 @@ impl ThermalDaemon {
     }
 }
 
+fn format_loop_status(
+    r: &Regulator,
+    global_snap: &crate::cooler::DeviceSnapshot,
+    engine_status: &str,
+) -> String {
+    let mut lines = Vec::new();
+    lines.push(engine_status.to_string());
+    lines.push("".to_string());
+
+    let associated_devices = get_associated_devices(r);
+
+    for dev in associated_devices {
+        lines.push(format!("[{}]", dev));
+
+        let prefix = format!("{}/", dev);
+
+        // Collect and sort temps for this device
+        let mut dev_temps = Vec::new();
+        for (k, &v) in &global_snap.temperatures {
+            if let Some(label) = k.strip_prefix(&prefix) {
+                dev_temps.push((label, v));
+            }
+        }
+        dev_temps.sort_by_key(|x| x.0);
+
+        if !dev_temps.is_empty() {
+            lines.push("  Temps:".to_string());
+            let max_temp_len = dev_temps.iter().map(|x| x.0.len()).max().unwrap_or(0);
+            let val_strs: Vec<String> = dev_temps.iter().map(|x| format!("{:.1}°C", x.1)).collect();
+            let max_val_len = val_strs.iter().map(|s| s.len()).max().unwrap_or(0);
+            for (idx, (label, _)) in dev_temps.iter().enumerate() {
+                let pad = " ".repeat(max_temp_len - label.len() + 1);
+                lines.push(format!("    {}:{}{:>width$}", label, pad, val_strs[idx], width = max_val_len));
+            }
+        }
+
+        // Collect and sort fans for this device
+        let mut dev_fans = Vec::new();
+        for (k, &v) in &global_snap.fan_rpms {
+            if let Some(label) = k.strip_prefix(&prefix) {
+                dev_fans.push((label, v));
+            }
+        }
+        dev_fans.sort_by_key(|x| x.0);
+
+        if !dev_fans.is_empty() {
+            lines.push("  Fans:".to_string());
+            let max_fan_len = dev_fans.iter().map(|x| x.0.len()).max().unwrap_or(0);
+            let val_strs: Vec<String> = dev_fans.iter().map(|x| format!("{} RPM", x.1)).collect();
+            let max_val_len = val_strs.iter().map(|s| s.len()).max().unwrap_or(0);
+            for (idx, (label, _)) in dev_fans.iter().enumerate() {
+                let pad = " ".repeat(max_fan_len - label.len() + 1);
+                lines.push(format!("    {}:{}{:>width$}", label, pad, val_strs[idx], width = max_val_len));
+            }
+        }
+        lines.push("".to_string());
+    }
+
+
+
+    lines.join("\n")
+}
+
+fn get_associated_devices(r: &Regulator) -> Vec<String> {
+    let mut devices = std::collections::HashSet::new();
+    for sensor in &r.sensors {
+        if let Some((dev, _)) = split_fully_qualified(sensor) {
+            devices.insert(dev.to_string());
+        }
+    }
+    for fan in &r.fan_targets {
+        if let Some((dev, _)) = split_fully_qualified(fan) {
+            devices.insert(dev.to_string());
+        }
+    }
+    let mut v: Vec<_> = devices.into_iter().collect();
+    v.sort();
+    v
+}
+
 fn split_fully_qualified(s: &str) -> Option<(&str, &str)> {
+
     let (dev, label) = s.split_once('/')?;
-    
-    
     Some((dev, label))
 }
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
     use crate::cooler::DeviceSnapshot;
     use crate::regulator::{RegulatorConfig, RegulationStrategy, SensorWeighting};

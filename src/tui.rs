@@ -188,15 +188,17 @@ fn render_regulator(frame: &mut Frame, area: Rect, state: &RegulatorState, focus
     let inner = main_block.inner(area);
     frame.render_widget(main_block, area);
 
-    let [top, bottom] =
-        Layout::vertical(vec![Constraint::Percentage(80), Constraint::Percentage(20)]).areas(inner);
-    let bottom_split: [Rect; 2] =
-        Layout::horizontal(vec![Constraint::Fill(4), Constraint::Min(20)]).areas(bottom);
+    let [left, right] =
+        Layout::horizontal(vec![Constraint::Fill(1), Constraint::Length(40)]).areas(inner);
 
-    render_temp_graph(frame, top, state);
-    render_fan_speed(frame, bottom_split[0], state);
-    render_status(frame, bottom_split[1], state);
+    let [left_top, left_bottom] =
+        Layout::vertical(vec![Constraint::Percentage(80), Constraint::Percentage(20)]).areas(left);
+
+    render_temp_graph(frame, left_top, state);
+    render_fan_speed(frame, left_bottom, state);
+    render_status(frame, right, state);
 }
+
 
 fn render_status(frame: &mut Frame, rect: Rect, state: &RegulatorState) {
     let text_block = Block::bordered()
