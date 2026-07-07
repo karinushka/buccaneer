@@ -61,9 +61,11 @@ impl Regulator {
 
         let step = self.engine.step(&snap, elapsed);
         let fan_duty = step.duty.value() as u8;
-        let last_fan_duty = *self.fan_history.last().unwrap_or(&20) as u8;
+        let last_fan_duty = self.fan_history.last().copied();
 
-        if last_fan_duty != fan_duty {
+
+        if last_fan_duty.is_none() || last_fan_duty.unwrap() as u8 != fan_duty {
+
             let mut duties = HashMap::new();
             for label in &self.fan_labels {
                 duties.insert(label.clone(), step.duty);
@@ -72,6 +74,7 @@ impl Regulator {
                 error!("Failed to set fan duty on {}: {}", self.device_name, err);
             }
         }
+
 
         if self.temp_history.len() >= MAX_SAMPLES {
             self.temp_history.remove(0);
