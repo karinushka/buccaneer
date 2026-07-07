@@ -43,27 +43,6 @@ pub struct DeviceSnapshot {
     pub fan_rpms: HashMap<String, u16>,
 }
 
-impl DeviceSnapshot {
-    pub fn format_status(&self) -> String {
-        let mut lines = Vec::new();
-        let mut temps: Vec<_> = self.temperatures.iter().collect();
-        temps.sort_by_key(|(k, _)| (*k).clone());
-        for (k, v) in temps {
-            lines.push(format!("{}: {:.02} °C", k, v));
-        }
-        let mut fans: Vec<_> = self.fan_rpms.iter().collect();
-        fans.sort_by_key(|(k, _)| (*k).clone());
-        for (k, v) in fans {
-            lines.push(format!("{}: {} RPM", k, v));
-        }
-        if lines.is_empty() {
-            "-".to_string()
-        } else {
-            lines.join("\n")
-        }
-    }
-}
-
 /// The domain port (seam) representing a physical or simulated fan controller.
 /// Communicates exclusively via bulk immutable message passing.
 pub trait CoolingDevice: Send {

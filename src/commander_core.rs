@@ -760,8 +760,6 @@ mod tests {
         let mut duties = HashMap::new();
         duties.insert("Pump Speed".to_string(), FanDuty::new(80).unwrap());
         assert!(commander.apply_duties(&duties).is_ok());
-
-        let status = snap.format_status();
-        assert!(status.contains("Water Temp: 38.00 °C"));
     }
 }
+
