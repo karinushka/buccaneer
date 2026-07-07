@@ -1,3 +1,4 @@
+use crate::cooler::DeviceSnapshot;
 use crate::error::{BuccaneerError, BuccaneerResult};
 use log::{info, warn};
 use serde::{Deserialize, Serialize};
@@ -24,7 +25,9 @@ pub struct RegulatorState {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct AppState {
     pub regulators: Vec<RegulatorState>,
+    pub global_snapshot: DeviceSnapshot,
 }
+
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub enum ServerMessage {
@@ -183,8 +186,10 @@ mod tests {
                     status_text: "OK".to_string(),
                     all_temperatures: HashMap::new(),
                 }],
+                global_snapshot: DeviceSnapshot::default(),
             };
             send_message(&mut stream, &ServerMessage::StateSnapshot(state))
+
                 .expect("Should send state");
         });
 

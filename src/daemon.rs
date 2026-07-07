@@ -190,7 +190,9 @@ impl ThermalDaemon {
                 .iter()
                 .map(|r| format_regulator_state(r, &global_snap, "Initializing".to_string()))
                 .collect(),
+            global_snapshot: global_snap.clone(),
         };
+
 
         {
             let mut lock = shared_state.write().unwrap();
@@ -285,7 +287,9 @@ impl ThermalDaemon {
                             format_regulator_state(r, &global_snap, regulator_statuses[idx].clone())
                         })
                         .collect(),
+                    global_snapshot: global_snap.clone(),
                 };
+
 
                 {
                     let mut lock = shared_state.write().unwrap();
