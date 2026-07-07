@@ -77,11 +77,13 @@ pub trait CoolingDevice: Send {
 /// An in-memory, deterministic implementation of `CoolingDevice` used for fast unit testing
 /// and dry-run simulation without physical hardware or byte-level protocol emulation.
 #[derive(Debug, Clone)]
+#[allow(unused)]
 pub struct FakeCoolingDevice {
     pub snapshot: DeviceSnapshot,
     pub applied_duties: HashMap<String, FanDuty>,
 }
 
+#[allow(unused)]
 impl FakeCoolingDevice {
     pub fn new(snapshot: DeviceSnapshot) -> Self {
         Self {
@@ -100,14 +102,15 @@ impl CoolingDevice for FakeCoolingDevice {
         for (k, v) in duties {
             self.applied_duties.insert(k.clone(), *v);
             // Simulate fan RPM change (e.g. 5000 max RPM at 100%)
-            self.snapshot.fan_rpms.insert(k.clone(), v.value() as u16 * 50);
+            self.snapshot
+                .fan_rpms
+                .insert(k.clone(), v.value() as u16 * 50);
         }
         Ok(())
     }
 }
 
 /// A trait defining the basic interface for interacting with a cooling device.
-
 pub trait Cooler: Send {
     /// Sets the blocking mode for HID operations on the device.
     ///
@@ -172,7 +175,6 @@ impl Cooler for HidDevice {
 }
 
 /// Opens an HID device by its product name.
-
 ///
 /// # Arguments
 /// * `name` - The product string name of the device to open (e.g., "H115i Platinum", "Commander PRO").

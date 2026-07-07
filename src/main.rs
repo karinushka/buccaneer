@@ -1,6 +1,6 @@
+use crate::error::BuccaneerResult;
 use clap::{Arg, Command};
 use log::error;
-use crate::error::BuccaneerResult;
 
 mod commander_core;
 mod commander_pro;
@@ -87,13 +87,14 @@ fn main() -> BuccaneerResult<()> {
             mock_mode,
         };
 
-        let (initial_config, reload_rx) = match config::ConfigManager::load_and_watch(config_path, overrides) {
-            Ok(res) => res,
-            Err(err) => {
-                error!("Failed to load config: {}", err);
-                return Err(err);
-            }
-        };
+        let (initial_config, reload_rx) =
+            match config::ConfigManager::load_and_watch(config_path, overrides) {
+                Ok(res) => res,
+                Err(err) => {
+                    error!("Failed to load config: {}", err);
+                    return Err(err);
+                }
+            };
 
         daemon::ThermalDaemon::run(initial_config, reload_rx, socket_path, debug_mode)?;
         Ok(())

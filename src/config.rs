@@ -1,3 +1,9 @@
+use crate::cooler::{CoolingDevice, FanDuty};
+use crate::error::{BuccaneerError, BuccaneerResult};
+use crate::regulator::{RegulationStrategy, RegulatorConfig, SensorWeighting};
+use log::warn;
+use notify::{EventKind, RecursiveMode, Watcher};
+use serde::Deserialize;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -5,12 +11,6 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
-use log::warn;
-use notify::{EventKind, RecursiveMode, Watcher};
-use serde::Deserialize;
-use crate::cooler::{CoolingDevice, FanDuty};
-use crate::error::{BuccaneerError, BuccaneerResult};
-use crate::regulator::{RegulatorConfig, RegulationStrategy, SensorWeighting};
 
 // --- Private TOML Deserialization Structs (Hidden behind the seam) ---
 
@@ -34,12 +34,19 @@ struct TomlMetricsConfig {
 
 impl Default for TomlMetricsConfig {
     fn default() -> Self {
-        Self { enabled: true, port: 9940 }
+        Self {
+            enabled: true,
+            port: 9940,
+        }
     }
 }
 
-fn default_true() -> bool { true }
-fn default_port() -> u16 { 9940 }
+fn default_true() -> bool {
+    true
+}
+fn default_port() -> u16 {
+    9940
+}
 
 #[derive(Debug, Deserialize, Clone)]
 #[serde(tag = "type")]
@@ -124,12 +131,14 @@ pub struct CliOverrides {
     pub mock_mode: bool,
 }
 
+type DeviceFactory = Arc<dyn Fn() -> BuccaneerResult<Arc<Mutex<dyn CoolingDevice>>> + Send + Sync>;
+
 /// A validated, self-describing specification for initializing a hardware cooling device
 /// and its associated thermal regulators.
 pub struct CoolingLoopSpec {
     pub device_name: String,
     pub regulators: Vec<RegulatorSpec>,
-    device_factory: Arc<dyn Fn() -> BuccaneerResult<Arc<Mutex<dyn CoolingDevice>>> + Send + Sync>,
+    device_factory: DeviceFactory,
 }
 
 impl Clone for CoolingLoopSpec {
@@ -196,7 +205,10 @@ pub struct ConfigManager;
 
 impl ConfigManager {
     /// Loads, validates, and merges CLI overrides without spawning background watch threads.
-    pub fn load_only<P: AsRef<Path>>(path: P, overrides: CliOverrides) -> BuccaneerResult<InitialConfig> {
+    pub fn load_only<P: AsRef<Path>>(
+        path: P,
+        overrides: CliOverrides,
+    ) -> BuccaneerResult<InitialConfig> {
         let content = fs::read_to_string(&path)?;
         Self::parse_and_validate(&content, &overrides)
     }
@@ -213,7 +225,9 @@ impl ConfigManager {
         let mut watcher = notify::recommended_watcher(move |res| {
             let _ = watch_tx.send(res);
         })
-        .map_err(|e| BuccaneerError::Config(format!("Failed to create filesystem watcher: {}", e)))?;
+        .map_err(|e| {
+            BuccaneerError::Config(format!("Failed to create filesystem watcher: {}", e))
+        })?;
 
         let watch_target = if let Some(parent) = path_buf.parent() {
             if parent.as_os_str().is_empty() {
@@ -227,18 +241,24 @@ impl ConfigManager {
 
         watcher
             .watch(watch_target, RecursiveMode::NonRecursive)
-            .map_err(|e| BuccaneerError::Config(format!("Failed to watch directory {:?}: {}", watch_target, e)))?;
+            .map_err(|e| {
+                BuccaneerError::Config(format!(
+                    "Failed to watch directory {:?}: {}",
+                    watch_target, e
+                ))
+            })?;
 
         thread::spawn(move || {
             let _watcher = watcher;
             for res in watch_rx {
                 match res {
-
                     Ok(event) => {
                         if matches!(event.kind, EventKind::Modify(_) | EventKind::Create(_)) {
                             let mut is_our_file = false;
                             for p in &event.paths {
-                                if let (Ok(canonical_p), Ok(canonical_target)) = (p.canonicalize(), path_buf.canonicalize()) {
+                                if let (Ok(canonical_p), Ok(canonical_target)) =
+                                    (p.canonicalize(), path_buf.canonicalize())
+                                {
                                     if canonical_p == canonical_target {
                                         is_our_file = true;
                                         break;
@@ -256,16 +276,19 @@ impl ConfigManager {
                                     Ok(content) => {
                                         match Self::parse_and_validate(&content, &overrides) {
                                             Ok(new_config) => {
-                                                let updated_setpoints: Vec<LoopSetpointUpdate> = new_config
-                                                    .cooling_loops
-                                                    .iter()
-                                                    .flat_map(|loop_spec| {
-                                                        loop_spec.regulators.iter().map(|r| LoopSetpointUpdate {
-                                                            loop_id: r.loop_id.clone(),
-                                                            new_target_temp: r.target_temp,
+                                                let updated_setpoints: Vec<LoopSetpointUpdate> =
+                                                    new_config
+                                                        .cooling_loops
+                                                        .iter()
+                                                        .flat_map(|loop_spec| {
+                                                            loop_spec.regulators.iter().map(|r| {
+                                                                LoopSetpointUpdate {
+                                                                    loop_id: r.loop_id.clone(),
+                                                                    new_target_temp: r.target_temp,
+                                                                }
+                                                            })
                                                         })
-                                                    })
-                                                    .collect();
+                                                        .collect();
 
                                                 let reload_event = ConfigReloadEvent {
                                                     tick_rate: new_config.tick_rate,
@@ -276,12 +299,18 @@ impl ConfigManager {
                                                 }
                                             }
                                             Err(err) => {
-                                                warn!("Config reload validation failed (error absorbed, keeping old config): {}", err);
+                                                warn!(
+                                                    "Config reload validation failed (error absorbed, keeping old config): {}",
+                                                    err
+                                                );
                                             }
                                         }
                                     }
                                     Err(err) => {
-                                        warn!("Failed to read modified config file (error absorbed): {}", err);
+                                        warn!(
+                                            "Failed to read modified config file (error absorbed): {}",
+                                            err
+                                        );
                                     }
                                 }
                             }
@@ -298,7 +327,10 @@ impl ConfigManager {
     }
 
     /// Parses TOML content, validates domain invariants, merges CLI overrides, and synthesizes mock fallbacks.
-    pub fn parse_and_validate(content: &str, overrides: &CliOverrides) -> BuccaneerResult<InitialConfig> {
+    pub fn parse_and_validate(
+        content: &str,
+        overrides: &CliOverrides,
+    ) -> BuccaneerResult<InitialConfig> {
         let toml_cfg: TomlConfig = toml::from_str(content)
             .map_err(|e| BuccaneerError::Config(format!("Failed to parse TOML config: {}", e)))?;
 
@@ -307,41 +339,71 @@ impl ConfigManager {
 
         let global_target = overrides.target_temp.or(toml_cfg.target).unwrap_or(42.0);
         if !(0.0..=100.0).contains(&global_target) {
-            return Err(BuccaneerError::Config("Target temperature must be between 0.0 and 100.0 °C".to_string()));
+            return Err(BuccaneerError::Config(
+                "Target temperature must be between 0.0 and 100.0 °C".to_string(),
+            ));
         }
 
         let mut cooling_loops = Vec::new();
 
         for dev_cfg in toml_cfg.devices {
             match dev_cfg {
-                TomlDeviceConfig::HydroPlatinum { name, target, temp_labels, fan_labels } => {
+                TomlDeviceConfig::HydroPlatinum {
+                    name,
+                    target,
+                    temp_labels,
+                    fan_labels,
+                } => {
                     if overrides.mock_mode {
                         continue;
                     }
                     let target_val = overrides.target_temp.or(target).unwrap_or(global_target);
                     if !(0.0..=100.0).contains(&target_val) {
-                        return Err(BuccaneerError::Config(format!("Invalid target temp for '{}': {}", name, target_val)));
+                        return Err(BuccaneerError::Config(format!(
+                            "Invalid target temp for '{}': {}",
+                            name, target_val
+                        )));
                     }
                     let name_clone = name.clone();
                     let temp_labels_clone = temp_labels.clone();
                     let fan_labels_clone = fan_labels.clone();
-                    let device_factory: Arc<dyn Fn() -> BuccaneerResult<Arc<Mutex<dyn CoolingDevice>>> + Send + Sync> = Arc::new(move || {
+                    let device_factory: DeviceFactory = Arc::new(move || {
                         let dev = crate::cooler::open_device(&name_clone)?;
-                        let platinum = crate::hydro_platinum::HydroPlatinum::new(dev, temp_labels_clone.clone(), fan_labels_clone.clone())?;
+                        let platinum = crate::hydro_platinum::HydroPlatinum::new(
+                            dev,
+                            temp_labels_clone.clone(),
+                            fan_labels_clone.clone(),
+                        )?;
                         Ok(Arc::new(Mutex::new(platinum)))
                     });
 
-                    let s_label = temp_labels.get("temp").cloned().unwrap_or_else(|| "Liquid".to_string());
+                    let s_label = temp_labels
+                        .get("temp")
+                        .cloned()
+                        .unwrap_or_else(|| "Liquid".to_string());
                     let f_labels = vec![
-                        fan_labels.get("fan1").cloned().unwrap_or_else(|| "Top Fan".to_string()),
-                        fan_labels.get("fan2").cloned().unwrap_or_else(|| "Bottom Fan".to_string()),
-                        fan_labels.get("pump").cloned().unwrap_or_else(|| "Pump".to_string()),
+                        fan_labels
+                            .get("fan1")
+                            .cloned()
+                            .unwrap_or_else(|| "Top Fan".to_string()),
+                        fan_labels
+                            .get("fan2")
+                            .cloned()
+                            .unwrap_or_else(|| "Bottom Fan".to_string()),
+                        fan_labels
+                            .get("pump")
+                            .cloned()
+                            .unwrap_or_else(|| "Pump".to_string()),
                     ];
                     let engine_config = RegulatorConfig {
                         name: name.clone(),
                         sensors: SensorWeighting::Single(s_label),
                         strategy: RegulationStrategy::Pid {
-                            kp: 8.0, ki: 0.4, kd: 4.0, setpoint: target_val, max_integral: 50.0,
+                            kp: 8.0,
+                            ki: 0.4,
+                            kd: 4.0,
+                            setpoint: target_val,
+                            max_integral: 50.0,
                         },
                         speed_floor: FanDuty::new(20).unwrap(),
                         fail_safe_duty: FanDuty::new(100).unwrap(),
@@ -362,36 +424,65 @@ impl ConfigManager {
                         device_factory,
                     });
                 }
-                TomlDeviceConfig::CommanderPro { name, regulators, temp_labels, fan_labels } => {
+                TomlDeviceConfig::CommanderPro {
+                    name,
+                    regulators,
+                    temp_labels,
+                    fan_labels,
+                } => {
                     if overrides.mock_mode {
                         continue;
                     }
                     let name_clone = name.clone();
                     let temp_labels_clone = temp_labels.clone();
                     let fan_labels_clone = fan_labels.clone();
-                    let device_factory: Arc<dyn Fn() -> BuccaneerResult<Arc<Mutex<dyn CoolingDevice>>> + Send + Sync> = Arc::new(move || {
+                    let device_factory: DeviceFactory = Arc::new(move || {
                         let dev = crate::cooler::open_device(&name_clone)?;
-                        let commander = crate::commander_pro::CommanderPro::new(dev, temp_labels_clone.clone(), fan_labels_clone.clone())?;
+                        let commander = crate::commander_pro::CommanderPro::new(
+                            dev,
+                            temp_labels_clone.clone(),
+                            fan_labels_clone.clone(),
+                        )?;
                         Ok(Arc::new(Mutex::new(commander)))
                     });
 
                     let mut reg_specs = Vec::new();
                     for reg_cfg in regulators {
-                        let target_val = overrides.target_temp.or(reg_cfg.target).unwrap_or(global_target);
+                        let target_val = overrides
+                            .target_temp
+                            .or(reg_cfg.target)
+                            .unwrap_or(global_target);
                         if !(0.0..=100.0).contains(&target_val) {
-                            return Err(BuccaneerError::Config(format!("Invalid target temp in '{}': {}", name, target_val)));
+                            return Err(BuccaneerError::Config(format!(
+                                "Invalid target temp in '{}': {}",
+                                name, target_val
+                            )));
                         }
                         let loop_id = format!("{} [Sensor {}]", name, reg_cfg.sensor);
-                        let s_label = temp_labels.get(&reg_cfg.sensor.to_string()).cloned().unwrap_or_else(|| format!("Temp {}", reg_cfg.sensor));
-                        let f_labels: Vec<String> = reg_cfg.fans.iter().map(|f| {
-                            fan_labels.get(&f.to_string()).cloned().unwrap_or_else(|| format!("Fan {}", f))
-                        }).collect();
+                        let s_label = temp_labels
+                            .get(&reg_cfg.sensor.to_string())
+                            .cloned()
+                            .unwrap_or_else(|| format!("Temp {}", reg_cfg.sensor));
+                        let f_labels: Vec<String> = reg_cfg
+                            .fans
+                            .iter()
+                            .map(|f| {
+                                fan_labels
+                                    .get(&f.to_string())
+                                    .cloned()
+                                    .unwrap_or_else(|| format!("Fan {}", f))
+                            })
+                            .collect();
 
                         let engine_config = RegulatorConfig {
                             name: loop_id.clone(),
                             sensors: SensorWeighting::Single(s_label),
                             strategy: RegulationStrategy::Pid {
-                                kp: 8.0, ki: 0.4, kd: 4.0, setpoint: target_val, max_integral: 50.0,
+                                kp: 8.0,
+                                ki: 0.4,
+                                kd: 4.0,
+                                setpoint: target_val,
+                                max_integral: 50.0,
                             },
                             speed_floor: FanDuty::new(20).unwrap(),
                             fail_safe_duty: FanDuty::new(100).unwrap(),
@@ -413,7 +504,13 @@ impl ConfigManager {
                         device_factory,
                     });
                 }
-                TomlDeviceConfig::CommanderCore { name, has_pump, regulators, temp_labels, fan_labels } => {
+                TomlDeviceConfig::CommanderCore {
+                    name,
+                    has_pump,
+                    regulators,
+                    temp_labels,
+                    fan_labels,
+                } => {
                     if overrides.mock_mode {
                         continue;
                     }
@@ -421,33 +518,71 @@ impl ConfigManager {
                     let name_clone = name.clone();
                     let temp_labels_clone = temp_labels.clone();
                     let fan_labels_clone = fan_labels.clone();
-                    let device_factory: Arc<dyn Fn() -> BuccaneerResult<Arc<Mutex<dyn CoolingDevice>>> + Send + Sync> = Arc::new(move || {
+                    let device_factory: DeviceFactory = Arc::new(move || {
                         let dev = crate::cooler::open_device(&name_clone)?;
-                        let commander = crate::commander_core::CommanderCore::new(dev, &name_clone, has_pump, temp_labels_clone.clone(), fan_labels_clone.clone())?;
+                        let commander = crate::commander_core::CommanderCore::new(
+                            dev,
+                            &name_clone,
+                            has_pump,
+                            temp_labels_clone.clone(),
+                            fan_labels_clone.clone(),
+                        )?;
                         Ok(Arc::new(Mutex::new(commander)))
                     });
 
                     let mut reg_specs = Vec::new();
                     for reg_cfg in regulators {
-                        let target_val = overrides.target_temp.or(reg_cfg.target).unwrap_or(global_target);
+                        let target_val = overrides
+                            .target_temp
+                            .or(reg_cfg.target)
+                            .unwrap_or(global_target);
                         if !(0.0..=100.0).contains(&target_val) {
-                            return Err(BuccaneerError::Config(format!("Invalid target temp in '{}': {}", name, target_val)));
+                            return Err(BuccaneerError::Config(format!(
+                                "Invalid target temp in '{}': {}",
+                                name, target_val
+                            )));
                         }
                         let loop_id = format!("{} [Sensor {}]", name, reg_cfg.sensor);
-                        let s_label = temp_labels.get(&reg_cfg.sensor.to_string()).cloned().unwrap_or_else(|| {
-                            if has_pump_val && reg_cfg.sensor == 0 { "Water Temp".to_string() } else { format!("Temp {}", if has_pump_val { reg_cfg.sensor } else { reg_cfg.sensor + 1 }) }
-                        });
-                        let f_labels: Vec<String> = reg_cfg.fans.iter().map(|f| {
-                            fan_labels.get(&f.to_string()).cloned().unwrap_or_else(|| {
-                                if has_pump_val && *f == 0 { "Pump Speed".to_string() } else { format!("Fan {}", if has_pump_val { *f } else { *f + 1 }) }
+                        let s_label = temp_labels
+                            .get(&reg_cfg.sensor.to_string())
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                if has_pump_val && reg_cfg.sensor == 0 {
+                                    "Water Temp".to_string()
+                                } else {
+                                    format!(
+                                        "Temp {}",
+                                        if has_pump_val {
+                                            reg_cfg.sensor
+                                        } else {
+                                            reg_cfg.sensor + 1
+                                        }
+                                    )
+                                }
+                            });
+                        let f_labels: Vec<String> = reg_cfg
+                            .fans
+                            .iter()
+                            .map(|f| {
+                                fan_labels.get(&f.to_string()).cloned().unwrap_or_else(|| {
+                                    if has_pump_val && *f == 0 {
+                                        "Pump Speed".to_string()
+                                    } else {
+                                        format!("Fan {}", if has_pump_val { *f } else { *f + 1 })
+                                    }
+                                })
                             })
-                        }).collect();
+                            .collect();
 
                         let engine_config = RegulatorConfig {
                             name: loop_id.clone(),
                             sensors: SensorWeighting::Single(s_label),
                             strategy: RegulationStrategy::Pid {
-                                kp: 8.0, ki: 0.4, kd: 4.0, setpoint: target_val, max_integral: 50.0,
+                                kp: 8.0,
+                                ki: 0.4,
+                                kd: 4.0,
+                                setpoint: target_val,
+                                max_integral: 50.0,
                             },
                             speed_floor: FanDuty::new(20).unwrap(),
                             fail_safe_duty: FanDuty::new(100).unwrap(),
@@ -469,30 +604,65 @@ impl ConfigManager {
                         device_factory,
                     });
                 }
-                TomlDeviceConfig::MockHydro { name, temp, change_high, change_low, target, temp_labels, fan_labels } => {
+                TomlDeviceConfig::MockHydro {
+                    name,
+                    temp,
+                    change_high,
+                    change_low,
+                    target,
+                    temp_labels,
+                    fan_labels,
+                } => {
                     let target_val = overrides.target_temp.or(target).unwrap_or(global_target);
                     if !(0.0..=100.0).contains(&target_val) {
-                        return Err(BuccaneerError::Config(format!("Invalid target temp for '{}': {}", name, target_val)));
+                        return Err(BuccaneerError::Config(format!(
+                            "Invalid target temp for '{}': {}",
+                            name, target_val
+                        )));
                     }
                     let temp_labels_clone = temp_labels.clone();
                     let fan_labels_clone = fan_labels.clone();
-                    let device_factory: Arc<dyn Fn() -> BuccaneerResult<Arc<Mutex<dyn CoolingDevice>>> + Send + Sync> = Arc::new(move || {
-                        let mock_dev = crate::hydro_platinum::MockHydroDevice::new(temp, change_high, change_low);
-                        let platinum = crate::hydro_platinum::HydroPlatinum::new(mock_dev, temp_labels_clone.clone(), fan_labels_clone.clone())?;
+                    let device_factory: DeviceFactory = Arc::new(move || {
+                        let mock_dev = crate::hydro_platinum::MockHydroDevice::new(
+                            temp,
+                            change_high,
+                            change_low,
+                        );
+                        let platinum = crate::hydro_platinum::HydroPlatinum::new(
+                            mock_dev,
+                            temp_labels_clone.clone(),
+                            fan_labels_clone.clone(),
+                        )?;
                         Ok(Arc::new(Mutex::new(platinum)))
                     });
 
-                    let s_label = temp_labels.get("temp").cloned().unwrap_or_else(|| "Liquid".to_string());
+                    let s_label = temp_labels
+                        .get("temp")
+                        .cloned()
+                        .unwrap_or_else(|| "Liquid".to_string());
                     let f_labels = vec![
-                        fan_labels.get("fan1").cloned().unwrap_or_else(|| "Top Fan".to_string()),
-                        fan_labels.get("fan2").cloned().unwrap_or_else(|| "Bottom Fan".to_string()),
-                        fan_labels.get("pump").cloned().unwrap_or_else(|| "Pump".to_string()),
+                        fan_labels
+                            .get("fan1")
+                            .cloned()
+                            .unwrap_or_else(|| "Top Fan".to_string()),
+                        fan_labels
+                            .get("fan2")
+                            .cloned()
+                            .unwrap_or_else(|| "Bottom Fan".to_string()),
+                        fan_labels
+                            .get("pump")
+                            .cloned()
+                            .unwrap_or_else(|| "Pump".to_string()),
                     ];
                     let engine_config = RegulatorConfig {
                         name: name.clone(),
                         sensors: SensorWeighting::Single(s_label),
                         strategy: RegulationStrategy::Pid {
-                            kp: 8.0, ki: 0.4, kd: 4.0, setpoint: target_val, max_integral: 50.0,
+                            kp: 8.0,
+                            ki: 0.4,
+                            kd: 4.0,
+                            setpoint: target_val,
+                            max_integral: 50.0,
                         },
                         speed_floor: FanDuty::new(20).unwrap(),
                         fail_safe_duty: FanDuty::new(100).unwrap(),
@@ -513,32 +683,68 @@ impl ConfigManager {
                         device_factory,
                     });
                 }
-                TomlDeviceConfig::MockCommander { name, temp, change_high, change_low, regulators, temp_labels, fan_labels } => {
+                TomlDeviceConfig::MockCommander {
+                    name,
+                    temp,
+                    change_high,
+                    change_low,
+                    regulators,
+                    temp_labels,
+                    fan_labels,
+                } => {
                     let temp_labels_clone = temp_labels.clone();
                     let fan_labels_clone = fan_labels.clone();
-                    let device_factory: Arc<dyn Fn() -> BuccaneerResult<Arc<Mutex<dyn CoolingDevice>>> + Send + Sync> = Arc::new(move || {
-                        let mock_dev = crate::commander_pro::MockCommanderDevice::new(temp, change_high, change_low);
-                        let commander = crate::commander_pro::CommanderPro::new(mock_dev, temp_labels_clone.clone(), fan_labels_clone.clone())?;
+                    let device_factory: DeviceFactory = Arc::new(move || {
+                        let mock_dev = crate::commander_pro::MockCommanderDevice::new(
+                            temp,
+                            change_high,
+                            change_low,
+                        );
+                        let commander = crate::commander_pro::CommanderPro::new(
+                            mock_dev,
+                            temp_labels_clone.clone(),
+                            fan_labels_clone.clone(),
+                        )?;
                         Ok(Arc::new(Mutex::new(commander)))
                     });
 
                     let mut reg_specs = Vec::new();
                     for reg_cfg in regulators {
-                        let target_val = overrides.target_temp.or(reg_cfg.target).unwrap_or(global_target);
+                        let target_val = overrides
+                            .target_temp
+                            .or(reg_cfg.target)
+                            .unwrap_or(global_target);
                         if !(0.0..=100.0).contains(&target_val) {
-                            return Err(BuccaneerError::Config(format!("Invalid target temp in '{}': {}", name, target_val)));
+                            return Err(BuccaneerError::Config(format!(
+                                "Invalid target temp in '{}': {}",
+                                name, target_val
+                            )));
                         }
                         let loop_id = format!("{} [Sensor {}]", name, reg_cfg.sensor);
-                        let s_label = temp_labels.get(&reg_cfg.sensor.to_string()).cloned().unwrap_or_else(|| format!("Temp {}", reg_cfg.sensor));
-                        let f_labels: Vec<String> = reg_cfg.fans.iter().map(|f| {
-                            fan_labels.get(&f.to_string()).cloned().unwrap_or_else(|| format!("Fan {}", f))
-                        }).collect();
+                        let s_label = temp_labels
+                            .get(&reg_cfg.sensor.to_string())
+                            .cloned()
+                            .unwrap_or_else(|| format!("Temp {}", reg_cfg.sensor));
+                        let f_labels: Vec<String> = reg_cfg
+                            .fans
+                            .iter()
+                            .map(|f| {
+                                fan_labels
+                                    .get(&f.to_string())
+                                    .cloned()
+                                    .unwrap_or_else(|| format!("Fan {}", f))
+                            })
+                            .collect();
 
                         let engine_config = RegulatorConfig {
                             name: loop_id.clone(),
                             sensors: SensorWeighting::Single(s_label),
                             strategy: RegulationStrategy::Pid {
-                                kp: 8.0, ki: 0.4, kd: 4.0, setpoint: target_val, max_integral: 50.0,
+                                kp: 8.0,
+                                ki: 0.4,
+                                kd: 4.0,
+                                setpoint: target_val,
+                                max_integral: 50.0,
                             },
                             speed_floor: FanDuty::new(20).unwrap(),
                             fail_safe_duty: FanDuty::new(100).unwrap(),
@@ -560,38 +766,89 @@ impl ConfigManager {
                         device_factory,
                     });
                 }
-                TomlDeviceConfig::MockCommanderCore { name, has_pump, temp, change_high, change_low, regulators, temp_labels, fan_labels } => {
+                TomlDeviceConfig::MockCommanderCore {
+                    name,
+                    has_pump,
+                    temp,
+                    change_high,
+                    change_low,
+                    regulators,
+                    temp_labels,
+                    fan_labels,
+                } => {
                     let has_pump_val = has_pump.unwrap_or(false);
                     let name_clone = name.clone();
                     let temp_labels_clone = temp_labels.clone();
                     let fan_labels_clone = fan_labels.clone();
-                    let device_factory: Arc<dyn Fn() -> BuccaneerResult<Arc<Mutex<dyn CoolingDevice>>> + Send + Sync> = Arc::new(move || {
-                        let mock_dev = crate::commander_core::MockCommanderCoreDevice::new(temp, change_high, change_low);
-                        let commander = crate::commander_core::CommanderCore::new(mock_dev, &name_clone, has_pump, temp_labels_clone.clone(), fan_labels_clone.clone())?;
+                    let device_factory: DeviceFactory = Arc::new(move || {
+                        let mock_dev = crate::commander_core::MockCommanderCoreDevice::new(
+                            temp,
+                            change_high,
+                            change_low,
+                        );
+                        let commander = crate::commander_core::CommanderCore::new(
+                            mock_dev,
+                            &name_clone,
+                            has_pump,
+                            temp_labels_clone.clone(),
+                            fan_labels_clone.clone(),
+                        )?;
                         Ok(Arc::new(Mutex::new(commander)))
                     });
 
                     let mut reg_specs = Vec::new();
                     for reg_cfg in regulators {
-                        let target_val = overrides.target_temp.or(reg_cfg.target).unwrap_or(global_target);
+                        let target_val = overrides
+                            .target_temp
+                            .or(reg_cfg.target)
+                            .unwrap_or(global_target);
                         if !(0.0..=100.0).contains(&target_val) {
-                            return Err(BuccaneerError::Config(format!("Invalid target temp in '{}': {}", name, target_val)));
+                            return Err(BuccaneerError::Config(format!(
+                                "Invalid target temp in '{}': {}",
+                                name, target_val
+                            )));
                         }
                         let loop_id = format!("{} [Sensor {}]", name, reg_cfg.sensor);
-                        let s_label = temp_labels.get(&reg_cfg.sensor.to_string()).cloned().unwrap_or_else(|| {
-                            if has_pump_val && reg_cfg.sensor == 0 { "Water Temp".to_string() } else { format!("Temp {}", if has_pump_val { reg_cfg.sensor } else { reg_cfg.sensor + 1 }) }
-                        });
-                        let f_labels: Vec<String> = reg_cfg.fans.iter().map(|f| {
-                            fan_labels.get(&f.to_string()).cloned().unwrap_or_else(|| {
-                                if has_pump_val && *f == 0 { "Pump Speed".to_string() } else { format!("Fan {}", if has_pump_val { *f } else { *f + 1 }) }
+                        let s_label = temp_labels
+                            .get(&reg_cfg.sensor.to_string())
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                if has_pump_val && reg_cfg.sensor == 0 {
+                                    "Water Temp".to_string()
+                                } else {
+                                    format!(
+                                        "Temp {}",
+                                        if has_pump_val {
+                                            reg_cfg.sensor
+                                        } else {
+                                            reg_cfg.sensor + 1
+                                        }
+                                    )
+                                }
+                            });
+                        let f_labels: Vec<String> = reg_cfg
+                            .fans
+                            .iter()
+                            .map(|f| {
+                                fan_labels.get(&f.to_string()).cloned().unwrap_or_else(|| {
+                                    if has_pump_val && *f == 0 {
+                                        "Pump Speed".to_string()
+                                    } else {
+                                        format!("Fan {}", if has_pump_val { *f } else { *f + 1 })
+                                    }
+                                })
                             })
-                        }).collect();
+                            .collect();
 
                         let engine_config = RegulatorConfig {
                             name: loop_id.clone(),
                             sensors: SensorWeighting::Single(s_label),
                             strategy: RegulationStrategy::Pid {
-                                kp: 8.0, ki: 0.4, kd: 4.0, setpoint: target_val, max_integral: 50.0,
+                                kp: 8.0,
+                                ki: 0.4,
+                                kd: 4.0,
+                                setpoint: target_val,
+                                max_integral: 50.0,
                             },
                             speed_floor: FanDuty::new(20).unwrap(),
                             fail_safe_duty: FanDuty::new(100).unwrap(),
@@ -617,19 +874,29 @@ impl ConfigManager {
         }
 
         if overrides.mock_mode && cooling_loops.is_empty() {
-            warn!("Mock mode active but no mock devices in config. Synthesizing default mock hydro loop.");
+            warn!(
+                "Mock mode active but no mock devices in config. Synthesizing default mock hydro loop."
+            );
             let name = "Default Mock Hydro".to_string();
             let target_val = global_target;
-            let device_factory: Arc<dyn Fn() -> BuccaneerResult<Arc<Mutex<dyn CoolingDevice>>> + Send + Sync> = Arc::new(move || {
+            let device_factory: DeviceFactory = Arc::new(move || {
                 let mock_dev = crate::hydro_platinum::MockHydroDevice::new(4000, 50, 30);
-                let hydro = crate::hydro_platinum::HydroPlatinum::new(mock_dev, HashMap::new(), HashMap::new())?;
+                let hydro = crate::hydro_platinum::HydroPlatinum::new(
+                    mock_dev,
+                    HashMap::new(),
+                    HashMap::new(),
+                )?;
                 Ok(Arc::new(Mutex::new(hydro)))
             });
             let engine_config = RegulatorConfig {
                 name: name.clone(),
                 sensors: SensorWeighting::Single("Liquid".to_string()),
                 strategy: RegulationStrategy::Pid {
-                    kp: 8.0, ki: 0.4, kd: 4.0, setpoint: target_val, max_integral: 50.0,
+                    kp: 8.0,
+                    ki: 0.4,
+                    kd: 4.0,
+                    setpoint: target_val,
+                    max_integral: 50.0,
                 },
                 speed_floor: FanDuty::new(20).unwrap(),
                 fail_safe_duty: FanDuty::new(100).unwrap(),
@@ -641,7 +908,11 @@ impl ConfigManager {
                 loop_id: name.clone(),
                 sensor_index: None,
                 target_temp: target_val,
-                fan_labels: vec!["Top Fan".to_string(), "Bottom Fan".to_string(), "Pump".to_string()],
+                fan_labels: vec![
+                    "Top Fan".to_string(),
+                    "Bottom Fan".to_string(),
+                    "Pump".to_string(),
+                ],
                 engine_config,
             };
             cooling_loops.push(CoolingLoopSpec {
@@ -666,7 +937,6 @@ mod tests {
     use std::path::PathBuf;
     use std::time::SystemTime;
 
-
     struct TempDirGuard(PathBuf);
     impl Drop for TempDirGuard {
         fn drop(&mut self) {
@@ -675,7 +945,10 @@ mod tests {
     }
 
     fn create_temp_dir() -> (TempDirGuard, PathBuf) {
-        let unique_id = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+        let unique_id = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let dir_path = std::env::temp_dir().join(format!("buccaneer_test_{}", unique_id));
         fs::create_dir_all(&dir_path).unwrap();
         (TempDirGuard(dir_path.clone()), dir_path)
@@ -731,7 +1004,7 @@ mod tests {
         let initial = ConfigManager::load_only(&config_path, overrides).unwrap();
         assert_eq!(initial.cooling_loops.len(), 1);
         assert_eq!(initial.cooling_loops[0].device_name, "Default Mock Hydro");
-        
+
         // Ensure device factory successfully creates the mock device in memory!
         let dev_res = initial.cooling_loops[0].open_device();
         assert!(dev_res.is_ok());
@@ -753,7 +1026,8 @@ mod tests {
         "#;
         fs::write(&config_path, toml_content).unwrap();
 
-        let (initial, rx) = ConfigManager::load_and_watch(&config_path, CliOverrides::default()).unwrap();
+        let (initial, rx) =
+            ConfigManager::load_and_watch(&config_path, CliOverrides::default()).unwrap();
         assert_eq!(initial.cooling_loops[0].regulators[0].target_temp, 40.0);
 
         thread::sleep(Duration::from_millis(50)); // Ensure OS watcher is registered
@@ -763,7 +1037,9 @@ mod tests {
         fs::write(&config_path, updated_content).unwrap();
 
         // Wait for debounced watcher notification
-        let reload_event = rx.recv_timeout(Duration::from_secs(3)).expect("Should receive reload event");
+        let reload_event = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("Should receive reload event");
         assert_eq!(reload_event.updated_setpoints.len(), 1);
         assert_eq!(reload_event.updated_setpoints[0].new_target_temp, 48.0);
     }
@@ -786,7 +1062,6 @@ mod tests {
         let (_, rx) = ConfigManager::load_and_watch(&config_path, CliOverrides::default()).unwrap();
 
         thread::sleep(Duration::from_millis(50)); // Ensure OS watcher is registered
-
 
         // Write malformed TOML to disk
         fs::write(&config_path, "invalid [[[ toml === syntax").unwrap();

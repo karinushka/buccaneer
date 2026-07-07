@@ -5,8 +5,6 @@ use std::sync::{Arc, Mutex};
 use crate::cooler::{Cooler, CoolingDevice, DeviceSnapshot, FanDuty, REPORT_LENGTH};
 use crate::error::{BuccaneerError, BuccaneerResult};
 
-
-
 #[derive(Debug)]
 #[repr(u8)]
 enum Command {
@@ -54,6 +52,7 @@ pub struct CommanderPro<C: Cooler> {
 }
 
 #[derive(Debug)]
+#[allow(unused)]
 struct InnerCommanderPro<C: Cooler> {
     cooler: C,
     fw_version: String,
@@ -163,7 +162,6 @@ impl<C: Cooler + 'static> CommanderPro<C> {
     }
 
     /// Retrieves the current RPM (Revolutions Per Minute) of a specific fan.
-
     pub fn get_fan_speed(&self, fan: u8) -> BuccaneerResult<u16> {
         let mut inner = self.inner.lock().unwrap();
         let fans_len = inner.fans.len();
@@ -242,14 +240,14 @@ impl<C: Cooler + 'static> CoolingDevice for CommanderPro<C> {
         for (idx, &active) in active_sensors.iter().enumerate() {
             if active {
                 let sensor_idx = idx as u8;
-                if let Ok(temp) = self.get_temperature(sensor_idx) {
-                    if temp > 0.0 {
-                        let label = temp_labels
-                            .get(&sensor_idx)
-                            .cloned()
-                            .unwrap_or_else(|| format!("Temp {}", sensor_idx));
-                        temperatures.insert(label, temp);
-                    }
+                if let Ok(temp) = self.get_temperature(sensor_idx)
+                    && temp > 0.0
+                {
+                    let label = temp_labels
+                        .get(&sensor_idx)
+                        .cloned()
+                        .unwrap_or_else(|| format!("Temp {}", sensor_idx));
+                    temperatures.insert(label, temp);
                 }
             }
         }
@@ -287,7 +285,9 @@ impl<C: Cooler + 'static> CoolingDevice for CommanderPro<C> {
                     .get(&fan_idx)
                     .cloned()
                     .unwrap_or_else(|| format!("Fan {}", fan_idx));
-                let duty_opt = duties.get(&label).or_else(|| duties.get(&format!("{}", fan_idx)));
+                let duty_opt = duties
+                    .get(&label)
+                    .or_else(|| duties.get(&format!("{}", fan_idx)));
                 if let Some(duty) = duty_opt {
                     let _ = self.set_fan_duty(fan_idx, duty.value());
                 }
@@ -298,7 +298,6 @@ impl<C: Cooler + 'static> CoolingDevice for CommanderPro<C> {
 }
 
 /// A mock implementation of a Commander Pro device for testing.
-
 pub struct MockCommanderDevice {
     response: Vec<u8>,
     temp: u16,

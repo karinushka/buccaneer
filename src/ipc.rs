@@ -1,12 +1,12 @@
+use crate::error::{BuccaneerError, BuccaneerResult};
+use log::{info, warn};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use log::{info, warn};
-use serde::{Deserialize, Serialize};
-use crate::error::{BuccaneerError, BuccaneerResult};
 
 pub const DEFAULT_SOCKET_PATH: &str = "/tmp/buccaneer.socket";
 
@@ -58,8 +58,9 @@ pub fn bind_socket<P: AsRef<Path>>(path: P) -> BuccaneerResult<UnixListener> {
         }
     }
 
-    let listener = UnixListener::bind(p)
-        .map_err(|e| BuccaneerError::Config(format!("Failed to bind UNIX socket {:?}: {}", p, e)))?;
+    let listener = UnixListener::bind(p).map_err(|e| {
+        BuccaneerError::Config(format!("Failed to bind UNIX socket {:?}: {}", p, e))
+    })?;
 
     // Restrict permissions to owner only (0600)
     let perms = fs::Permissions::from_mode(0o600);
@@ -86,7 +87,9 @@ pub fn send_message<W: Write, M: Serialize>(writer: &mut W, msg: &M) -> Buccanee
 }
 
 /// Reads a single line-delimited JSON message from a buffered reader.
-pub fn receive_message<R: BufRead, M: for<'de> Deserialize<'de>>(reader: &mut R) -> BuccaneerResult<Option<M>> {
+pub fn receive_message<R: BufRead, M: for<'de> Deserialize<'de>>(
+    reader: &mut R,
+) -> BuccaneerResult<Option<M>> {
     let mut line = String::new();
     let bytes_read = reader
         .read_line(&mut line)
@@ -114,7 +117,10 @@ mod tests {
     }
 
     fn create_temp_dir() -> (TempDirGuard, std::path::PathBuf) {
-        let unique_id = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+        let unique_id = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let dir_path = std::env::temp_dir().join(format!("buccaneer_ipc_test_{}", unique_id));
         fs::create_dir_all(&dir_path).unwrap();
         (TempDirGuard(dir_path.clone()), dir_path)
@@ -162,7 +168,8 @@ mod tests {
             let mut reader = BufReader::new(stream.try_clone().unwrap());
 
             // Receive GetState command from client
-            let cmd: Option<ClientMessage> = receive_message(&mut reader).expect("Should read command");
+            let cmd: Option<ClientMessage> =
+                receive_message(&mut reader).expect("Should read command");
             assert_eq!(cmd, Some(ClientMessage::GetState));
 
             // Send StateSnapshot back
@@ -177,16 +184,19 @@ mod tests {
                     all_temperatures: HashMap::new(),
                 }],
             };
-            send_message(&mut stream, &ServerMessage::StateSnapshot(state)).expect("Should send state");
+            send_message(&mut stream, &ServerMessage::StateSnapshot(state))
+                .expect("Should send state");
         });
 
         thread::sleep(Duration::from_millis(50)); // Allow server thread to reach accept()
 
-        let mut client_stream = UnixStream::connect(&socket_path_clone).expect("Client should connect");
+        let mut client_stream =
+            UnixStream::connect(&socket_path_clone).expect("Client should connect");
         send_message(&mut client_stream, &ClientMessage::GetState).expect("Should send GetState");
 
         let mut client_reader = BufReader::new(client_stream.try_clone().unwrap());
-        let resp: Option<ServerMessage> = receive_message(&mut client_reader).expect("Should receive response");
+        let resp: Option<ServerMessage> =
+            receive_message(&mut client_reader).expect("Should receive response");
 
         match resp {
             Some(ServerMessage::StateSnapshot(state)) => {

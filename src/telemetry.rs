@@ -1,8 +1,8 @@
-use std::sync::{Arc, RwLock};
-use std::thread::{self, JoinHandle};
-use log::info;
 use crate::error::{BuccaneerError, BuccaneerResult};
 use crate::ipc::AppState;
+use log::info;
+use std::sync::{Arc, RwLock};
+use std::thread::{self, JoinHandle};
 
 pub struct MetricsServer {
     _handle: JoinHandle<()>,
@@ -12,10 +12,17 @@ impl MetricsServer {
     /// Starts a Prometheus HTTP metrics server on the specified port in a background thread.
     pub fn start(port: u16, shared_state: Arc<RwLock<Option<AppState>>>) -> BuccaneerResult<Self> {
         let server_addr = format!("0.0.0.0:{}", port);
-        let server = tiny_http::Server::http(&server_addr)
-            .map_err(|e| BuccaneerError::Config(format!("Failed to bind HTTP metrics server on {}: {}", server_addr, e)))?;
+        let server = tiny_http::Server::http(&server_addr).map_err(|e| {
+            BuccaneerError::Config(format!(
+                "Failed to bind HTTP metrics server on {}: {}",
+                server_addr, e
+            ))
+        })?;
 
-        info!("Prometheus metrics server listening on http://{}", server_addr);
+        info!(
+            "Prometheus metrics server listening on http://{}",
+            server_addr
+        );
 
         let handle = thread::spawn(move || {
             for request in server.incoming_requests() {
@@ -23,14 +30,24 @@ impl MetricsServer {
                     let state_lock = shared_state.read().unwrap();
                     if let Some(ref state) = *state_lock {
                         let body = format_prometheus_metrics(state);
-                        let response = tiny_http::Response::from_string(body)
-                            .with_header(tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"text/plain; version=0.0.4"[..]).unwrap());
+                        let response = tiny_http::Response::from_string(body).with_header(
+                            tiny_http::Header::from_bytes(
+                                &b"Content-Type"[..],
+                                &b"text/plain; version=0.0.4"[..],
+                            )
+                            .unwrap(),
+                        );
                         let _ = request.respond(response);
                     } else {
-                        let _ = request.respond(tiny_http::Response::from_string("No metrics cached yet").with_status_code(503));
+                        let _ = request.respond(
+                            tiny_http::Response::from_string("No metrics cached yet")
+                                .with_status_code(503),
+                        );
                     }
                 } else {
-                    let _ = request.respond(tiny_http::Response::from_string("Not Found").with_status_code(404));
+                    let _ = request.respond(
+                        tiny_http::Response::from_string("Not Found").with_status_code(404),
+                    );
                 }
             }
         });
@@ -76,8 +93,8 @@ pub fn format_prometheus_metrics(state: &AppState) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
     use crate::ipc::RegulatorState;
+    use std::collections::HashMap;
 
     #[test]
     fn test_format_prometheus_metrics() {
@@ -101,8 +118,12 @@ mod tests {
 
         let output = format_prometheus_metrics(&state);
         assert!(output.contains("# HELP buccaneer_temperature_celsius"));
-        assert!(output.contains("buccaneer_temperature_celsius{device=\"Hydro Platinum\",sensor=\"Liquid\"} 38.50"));
-        assert!(output.contains("buccaneer_temperature_celsius{device=\"Hydro Platinum\",sensor=\"VRM\"} 50.00"));
+        assert!(output.contains(
+            "buccaneer_temperature_celsius{device=\"Hydro Platinum\",sensor=\"Liquid\"} 38.50"
+        ));
+        assert!(output.contains(
+            "buccaneer_temperature_celsius{device=\"Hydro Platinum\",sensor=\"VRM\"} 50.00"
+        ));
         assert!(output.contains("buccaneer_fan_duty_percent{device=\"Front Hydro\"} 45"));
     }
 }

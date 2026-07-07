@@ -6,8 +6,6 @@ use std::ops::RangeInclusive;
 use crate::cooler::{Cooler, CoolingDevice, DeviceSnapshot, FanDuty, REPORT_LENGTH};
 use crate::error::{BuccaneerError, BuccaneerResult};
 
-
-
 const WRITE_PREFIX: u8 = 0x3f;
 const CMD_GET_STATUS: u8 = 0xff;
 const CMD_SET_COOLING: u8 = 0x14;
@@ -181,7 +179,6 @@ impl<C: Cooler + 'static> HydroPlatinum<C> {
 }
 
 impl<C: Cooler + 'static> CoolingDevice for HydroPlatinum<C> {
-
     fn read_snapshot(&mut self) -> BuccaneerResult<DeviceSnapshot> {
         let temp_val = self.get_temperature()?;
         let mut temperatures = HashMap::new();
@@ -227,7 +224,6 @@ impl<C: Cooler + 'static> CoolingDevice for HydroPlatinum<C> {
 }
 
 pub struct MockHydroDevice {
-
     response: Vec<u8>,
     temp: u16,
     fans: [u8; 3],

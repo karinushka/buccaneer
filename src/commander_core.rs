@@ -7,8 +7,6 @@ use std::time::{Duration, Instant};
 use crate::cooler::{Cooler, CoolingDevice, DeviceSnapshot, FanDuty};
 use crate::error::{BuccaneerError, BuccaneerResult};
 
-
-
 pub const CORE_REPORT_LENGTH: usize = 96;
 const FAN_COUNT: usize = 6;
 
@@ -102,11 +100,7 @@ impl<C: Cooler + 'static> CommanderCore<C> {
     }
 
     /// Reads multi-packet endpoint data from the Commander Core.
-    fn read_data(
-        cooler: &mut C,
-        mode: &[u8],
-        data_type: &[u8],
-    ) -> BuccaneerResult<Vec<u8>> {
+    fn read_data(cooler: &mut C, mode: &[u8], data_type: &[u8]) -> BuccaneerResult<Vec<u8>> {
         Self::send_command(cooler, &CMD_OPEN_ENDPOINT, Some(mode))?;
         let raw_data = Self::send_command(cooler, &CMD_READ_INITIAL, None)?;
         let more_raw_data = Self::send_command(cooler, &CMD_READ_MORE, None)?;
@@ -117,7 +111,11 @@ impl<C: Cooler + 'static> CommanderCore<C> {
             return Err(BuccaneerError::Protocol(format!(
                 "Device returned incorrect data type: expected {:?}, got {:?}",
                 data_type,
-                if raw_data.len() >= 5 { &raw_data[3..5] } else { &[] }
+                if raw_data.len() >= 5 {
+                    &raw_data[3..5]
+                } else {
+                    &[]
+                }
             )));
         }
 
@@ -236,12 +234,13 @@ impl<C: Cooler + 'static> CommanderCore<C> {
                 }
             }
 
-            let res_temps = CommanderCore::read_data(
-                &mut in_ref.cooler,
-                &MODE_GET_TEMPS,
-                &DATA_TYPE_TEMPS,
-            )?;
-            let num_temps = if !res_temps.is_empty() { res_temps[0] as usize } else { 0 };
+            let res_temps =
+                CommanderCore::read_data(&mut in_ref.cooler, &MODE_GET_TEMPS, &DATA_TYPE_TEMPS)?;
+            let num_temps = if !res_temps.is_empty() {
+                res_temps[0] as usize
+            } else {
+                0
+            };
             for i in 0..num_temps {
                 let offset = 1 + i * 3;
                 if offset < res_temps.len() {
@@ -260,7 +259,6 @@ impl<C: Cooler + 'static> CommanderCore<C> {
     }
 
     /// Retrieves the current RPM of a specific fan.
-
     pub fn get_fan_speed(&self, fan: u8) -> BuccaneerResult<u16> {
         let mut inner = self.inner.lock().unwrap();
         let speeds = inner.get_cached_speeds()?;
@@ -476,19 +474,19 @@ impl<C: Cooler + 'static> CoolingDevice for CommanderCore<C> {
         for (idx, &active) in active_sensors.iter().enumerate() {
             if active {
                 let sensor_idx = idx as u8;
-                if let Ok(temp) = self.get_temperature(sensor_idx) {
-                    if temp > 0.0 {
-                        let default_label = if has_pump && idx == 0 {
-                            "Water Temp".to_string()
-                        } else {
-                            format!("Temp {}", if has_pump { idx } else { idx + 1 })
-                        };
-                        let label = temp_labels
-                            .get(&sensor_idx)
-                            .cloned()
-                            .unwrap_or(default_label);
-                        temperatures.insert(label, temp);
-                    }
+                if let Ok(temp) = self.get_temperature(sensor_idx)
+                    && temp > 0.0
+                {
+                    let default_label = if has_pump && idx == 0 {
+                        "Water Temp".to_string()
+                    } else {
+                        format!("Temp {}", if has_pump { idx } else { idx + 1 })
+                    };
+                    let label = temp_labels
+                        .get(&sensor_idx)
+                        .cloned()
+                        .unwrap_or(default_label);
+                    temperatures.insert(label, temp);
                 }
             }
         }
@@ -503,10 +501,7 @@ impl<C: Cooler + 'static> CoolingDevice for CommanderCore<C> {
                     } else {
                         format!("Fan {}", if has_pump { idx } else { idx + 1 })
                     };
-                    let label = fan_labels
-                        .get(&fan_idx)
-                        .cloned()
-                        .unwrap_or(default_label);
+                    let label = fan_labels.get(&fan_idx).cloned().unwrap_or(default_label);
                     fan_rpms.insert(label, speed);
                 }
             }
@@ -536,11 +531,10 @@ impl<C: Cooler + 'static> CoolingDevice for CommanderCore<C> {
                 } else {
                     format!("Fan {}", if has_pump { idx } else { idx + 1 })
                 };
-                let label = fan_labels
-                    .get(&fan_idx)
-                    .cloned()
-                    .unwrap_or(default_label);
-                let duty_opt = duties.get(&label).or_else(|| duties.get(&format!("{}", fan_idx)));
+                let label = fan_labels.get(&fan_idx).cloned().unwrap_or(default_label);
+                let duty_opt = duties
+                    .get(&label)
+                    .or_else(|| duties.get(&format!("{}", fan_idx)));
                 if let Some(duty) = duty_opt {
                     let _ = self.set_fans_duty(&[fan_idx], duty.value());
                 }
@@ -551,7 +545,6 @@ impl<C: Cooler + 'static> CoolingDevice for CommanderCore<C> {
 }
 
 /// A mock implementation of a Commander Core device for testing.
-
 pub struct MockCommanderCoreDevice {
     response_queue: Vec<Vec<u8>>,
     temp: u16,      // in tenths of a degree, e.g. 350 = 35.0 °C
@@ -600,11 +593,9 @@ impl Cooler for MockCommanderCoreDevice {
             0x01 => {
                 // Wake or Sleep
                 if data.len() >= 6 && data[2..6] == CMD_WAKE {
-                    self.response_queue
-                        .push(vec![0x00, 0x01, 0x03, 0x00, 0x02]);
+                    self.response_queue.push(vec![0x00, 0x01, 0x03, 0x00, 0x02]);
                 } else {
-                    self.response_queue
-                        .push(vec![0x00, 0x01, 0x03, 0x00, 0x01]);
+                    self.response_queue.push(vec![0x00, 0x01, 0x03, 0x00, 0x01]);
                 }
             }
             0x02 => {
@@ -646,45 +637,45 @@ impl Cooler for MockCommanderCoreDevice {
                 resp[0] = 0x00;
                 resp[1] = 0x08;
 
-                if step == 0x01 {
-                    if let Some(ref mode) = self.open_mode {
-                        if mode.as_slice() == MODE_CONNECTED_SPEEDS {
-                            resp[3..5].copy_from_slice(&DATA_TYPE_CONNECTED_SPEEDS);
-                            resp[5] = FAN_COUNT as u8;
-                            for i in 0..FAN_COUNT {
-                                resp[6 + i] = 0x07; // connected
-                            }
-                        } else if mode.as_slice() == MODE_GET_SPEEDS {
-                            resp[3..5].copy_from_slice(&DATA_TYPE_SPEEDS);
-                            resp[5] = FAN_COUNT as u8;
-                            for i in 0..FAN_COUNT {
-                                let rpm = self.fans[i];
-                                let le = rpm.to_le_bytes();
-                                resp[6 + i * 2..6 + i * 2 + 2].copy_from_slice(&le);
-                            }
-                        } else if mode.as_slice() == MODE_GET_TEMPS {
-                            resp[3..5].copy_from_slice(&DATA_TYPE_TEMPS);
-                            resp[5] = 4; // 4 sensors
-                            for i in 0..4 {
-                                let offset = 6 + i * 3;
-                                resp[offset] = 0x00; // connected
-                                let temp_le = self.temp.to_le_bytes();
-                                resp[offset + 1..offset + 3].copy_from_slice(&temp_le);
-                            }
-                        } else if mode.as_slice() == MODE_HW_SPEED_MODE {
-                            resp[3..5].copy_from_slice(&DATA_TYPE_HW_SPEED_MODE);
-                            resp[5] = FAN_COUNT as u8;
-                            for i in 0..FAN_COUNT {
-                                resp[6 + i] = FAN_MODE_FIXED_PERCENT;
-                            }
-                        } else if mode.as_slice() == MODE_HW_FIXED_PERCENT {
-                            resp[3..5].copy_from_slice(&DATA_TYPE_HW_FIXED_PERCENT);
-                            resp[5] = FAN_COUNT as u8;
-                            for i in 0..FAN_COUNT {
-                                let offset = 6 + i * 2;
-                                let duty_le = (self.fans[i] / 50).to_le_bytes();
-                                resp[offset..offset + 2].copy_from_slice(&duty_le);
-                            }
+                if step == 0x01
+                    && let Some(ref mode) = self.open_mode
+                {
+                    if mode.as_slice() == MODE_CONNECTED_SPEEDS {
+                        resp[3..5].copy_from_slice(&DATA_TYPE_CONNECTED_SPEEDS);
+                        resp[5] = FAN_COUNT as u8;
+                        for i in 0..FAN_COUNT {
+                            resp[6 + i] = 0x07; // connected
+                        }
+                    } else if mode.as_slice() == MODE_GET_SPEEDS {
+                        resp[3..5].copy_from_slice(&DATA_TYPE_SPEEDS);
+                        resp[5] = FAN_COUNT as u8;
+                        for i in 0..FAN_COUNT {
+                            let rpm = self.fans[i];
+                            let le = rpm.to_le_bytes();
+                            resp[6 + i * 2..6 + i * 2 + 2].copy_from_slice(&le);
+                        }
+                    } else if mode.as_slice() == MODE_GET_TEMPS {
+                        resp[3..5].copy_from_slice(&DATA_TYPE_TEMPS);
+                        resp[5] = 4; // 4 sensors
+                        for i in 0..4 {
+                            let offset = 6 + i * 3;
+                            resp[offset] = 0x00; // connected
+                            let temp_le = self.temp.to_le_bytes();
+                            resp[offset + 1..offset + 3].copy_from_slice(&temp_le);
+                        }
+                    } else if mode.as_slice() == MODE_HW_SPEED_MODE {
+                        resp[3..5].copy_from_slice(&DATA_TYPE_HW_SPEED_MODE);
+                        resp[5] = FAN_COUNT as u8;
+                        for i in 0..FAN_COUNT {
+                            resp[6 + i] = FAN_MODE_FIXED_PERCENT;
+                        }
+                    } else if mode.as_slice() == MODE_HW_FIXED_PERCENT {
+                        resp[3..5].copy_from_slice(&DATA_TYPE_HW_FIXED_PERCENT);
+                        resp[5] = FAN_COUNT as u8;
+                        for i in 0..FAN_COUNT {
+                            let offset = 6 + i * 2;
+                            let duty_le = (self.fans[i] / 50).to_le_bytes();
+                            resp[offset..offset + 2].copy_from_slice(&duty_le);
                         }
                     }
                 }
@@ -692,19 +683,20 @@ impl Cooler for MockCommanderCoreDevice {
             }
             0x06 | 0x07 => {
                 // Write / Write More
-                if let Some(ref mode) = self.open_mode {
-                    if mode.as_slice() == MODE_HW_FIXED_PERCENT && data.len() >= 12 {
-                        // In packet 0x06, data starts at index 10 (after total len, 0x00s, and data type)
-                        for i in 0..FAN_COUNT {
-                            let offset = 11 + i * 2;
-                            if offset + 1 < data.len() {
-                                let duty = u16::from_le_bytes([data[offset], data[offset + 1]]);
-                                self.fans[i] = duty * 50; // simulated 5000 max RPM at 100%
-                                if duty as u8 > self.change_high {
-                                    self.temp = self.temp.saturating_sub(10);
-                                } else if (duty as u8) < self.change_low {
-                                    self.temp = self.temp.saturating_add(10);
-                                }
+                if let Some(ref mode) = self.open_mode
+                    && mode.as_slice() == MODE_HW_FIXED_PERCENT
+                    && data.len() >= 12
+                {
+                    // In packet 0x06, data starts at index 10 (after total len, 0x00s, and data type)
+                    for i in 0..FAN_COUNT {
+                        let offset = 11 + i * 2;
+                        if offset + 1 < data.len() {
+                            let duty = u16::from_le_bytes([data[offset], data[offset + 1]]);
+                            self.fans[i] = duty * 50; // simulated 5000 max RPM at 100%
+                            if duty as u8 > self.change_high {
+                                self.temp = self.temp.saturating_sub(10);
+                            } else if (duty as u8) < self.change_low {
+                                self.temp = self.temp.saturating_add(10);
                             }
                         }
                     }
@@ -773,4 +765,3 @@ mod tests {
         assert!(status.contains("Water Temp: 38.00 °C"));
     }
 }
-

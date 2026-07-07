@@ -1,8 +1,7 @@
-use std::io::BufReader;
-use std::os::unix::net::UnixStream;
-use std::sync::mpsc::{self, Receiver};
-use std::thread;
-use std::time::{Duration, Instant};
+use crate::error::BuccaneerResult;
+use crate::ipc::{
+    AppState, ClientMessage, RegulatorState, ServerMessage, receive_message, send_message,
+};
 use ratatui::{
     DefaultTerminal, Frame,
     crossterm::event::{self, Event, KeyCode},
@@ -11,8 +10,11 @@ use ratatui::{
     symbols::Marker,
     widgets::{Axis, Block, BorderType, Chart, Dataset, Paragraph, Sparkline},
 };
-use crate::error::BuccaneerResult;
-use crate::ipc::{AppState, ClientMessage, RegulatorState, ServerMessage, receive_message, send_message};
+use std::io::BufReader;
+use std::os::unix::net::UnixStream;
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::{Duration, Instant};
 
 pub struct FrontendDashboard;
 
@@ -43,12 +45,15 @@ impl FrontendDashboard {
                         let (tx, rx) = mpsc::channel();
                         thread::spawn(move || {
                             let mut reader = BufReader::new(stream_clone);
-                            while let Ok(Some(msg)) = receive_message::<_, ServerMessage>(&mut reader) {
+                            while let Ok(Some(msg)) =
+                                receive_message::<_, ServerMessage>(&mut reader)
+                            {
                                 if tx.send(msg).is_err() {
                                     break;
                                 }
                             }
-                            let _ = tx.send(ServerMessage::Error("Disconnected from daemon".to_string()));
+                            let _ = tx
+                                .send(ServerMessage::Error("Disconnected from daemon".to_string()));
                         });
 
                         // Request immediate state broadcast
@@ -85,12 +90,13 @@ impl FrontendDashboard {
                 offline_msg = format!("Daemon Offline ({}) - Retrying every 1s...", err);
             }
 
-
             // Step 3: Draw TUI Frame
             terminal.draw(|frame| {
                 let full_area = frame.area();
                 let main_area = if !offline_msg.is_empty() {
-                    let [banner_rect, rest] = Layout::vertical([Constraint::Length(3), Constraint::Fill(1)]).areas(full_area);
+                    let [banner_rect, rest] =
+                        Layout::vertical([Constraint::Length(3), Constraint::Fill(1)])
+                            .areas(full_area);
                     let p = Paragraph::new(offline_msg.clone())
                         .style(Style::default().fg(Color::Yellow).bold())
                         .block(Block::bordered().title("Warning"));
@@ -121,39 +127,47 @@ impl FrontendDashboard {
             })?;
 
             // Step 4: Dynamic keyboard input polling (50ms timeout)
-            if event::poll(Duration::from_millis(50))? && let Event::Key(key) = event::read()? {
+            if event::poll(Duration::from_millis(50))?
+                && let Event::Key(key) = event::read()?
+            {
                 match key.code {
                     KeyCode::Char('q') => {
                         // Closing TUI exits client cleanly without shutting down daemon!
                         return Ok(());
                     }
                     KeyCode::Tab => {
-                        if let Some(ref state) = app_state {
-                            if !state.regulators.is_empty() {
-                                focus = (focus + 1) % state.regulators.len();
-                            }
+                        if let Some(ref state) = app_state
+                            && !state.regulators.is_empty()
+                        {
+                            focus = (focus + 1) % state.regulators.len();
                         }
                     }
                     KeyCode::Char('j') => {
-                        if let (Some(stream), Some(state)) = (&mut stream_opt, &app_state) {
-                            if focus < state.regulators.len() {
-                                let current_target = state.regulators[focus].target;
-                                let _ = send_message(stream, &ClientMessage::SetTarget {
+                        if let (Some(stream), Some(state)) = (&mut stream_opt, &app_state)
+                            && focus < state.regulators.len()
+                        {
+                            let current_target = state.regulators[focus].target;
+                            let _ = send_message(
+                                stream,
+                                &ClientMessage::SetTarget {
                                     regulator_idx: focus,
                                     target: current_target - 1.0,
-                                });
-                            }
+                                },
+                            );
                         }
                     }
                     KeyCode::Char('k') => {
-                        if let (Some(stream), Some(state)) = (&mut stream_opt, &app_state) {
-                            if focus < state.regulators.len() {
-                                let current_target = state.regulators[focus].target;
-                                let _ = send_message(stream, &ClientMessage::SetTarget {
+                        if let (Some(stream), Some(state)) = (&mut stream_opt, &app_state)
+                            && focus < state.regulators.len()
+                        {
+                            let current_target = state.regulators[focus].target;
+                            let _ = send_message(
+                                stream,
+                                &ClientMessage::SetTarget {
                                     regulator_idx: focus,
                                     target: current_target + 1.0,
-                                });
-                            }
+                                },
+                            );
                         }
                     }
 
@@ -252,8 +266,8 @@ fn render_temp_graph(frame: &mut Frame, rect: Rect, state: &RegulatorState) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ratatui::backend::TestBackend;
     use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
     use std::collections::HashMap;
 
     #[test]
@@ -274,12 +288,13 @@ mod tests {
             all_temperatures: temps,
         };
 
-        terminal.draw(|frame| {
-            render_regulator(frame, frame.area(), &state, true);
-        }).unwrap();
+        terminal
+            .draw(|frame| {
+                render_regulator(frame, frame.area(), &state, true);
+            })
+            .unwrap();
 
         let buffer = terminal.backend().buffer();
         assert!(!buffer.content.is_empty());
     }
 }
-

@@ -1,11 +1,12 @@
+use crate::cooler::{DeviceSnapshot, FanDuty};
 use std::collections::HashMap;
 use std::time::Duration;
-use crate::cooler::{DeviceSnapshot, FanDuty};
 
 use crate::error::{BuccaneerError, BuccaneerResult};
 
 /// Defines how multiple thermal sensors are combined into a single input temperature.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(unused)]
 pub enum SensorWeighting {
     /// Use a single sensor by channel label (e.g., "Water Temp" or "0").
     Single(String),
@@ -17,6 +18,7 @@ pub enum SensorWeighting {
 
 /// Control strategy for determining target fan speed.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(unused)]
 pub enum RegulationStrategy {
     /// PID control targeting a specific setpoint in °C.
     Pid {
@@ -144,7 +146,10 @@ impl ThermalRegulator {
 
     /// Sets a new target temperature setpoint if the strategy is PID.
     pub fn set_target_temp(&mut self, target: f32) {
-        if let RegulationStrategy::Pid { ref mut setpoint, .. } = self.config.strategy {
+        if let RegulationStrategy::Pid {
+            ref mut setpoint, ..
+        } = self.config.strategy
+        {
             *setpoint = target;
         }
     }
@@ -160,16 +165,19 @@ impl ThermalRegulator {
     /// Resolves the effective temperature from the snapshot according to `SensorWeighting`.
     fn resolve_temperature(&self, snapshot: &DeviceSnapshot) -> Option<f32> {
         match &self.config.sensors {
-            SensorWeighting::Single(label) => {
-                snapshot.temperatures.get(label).filter(|&&t| !t.is_nan() && t > 0.0).copied()
-            }
+            SensorWeighting::Single(label) => snapshot
+                .temperatures
+                .get(label)
+                .filter(|&&t| !t.is_nan() && t > 0.0)
+                .copied(),
             SensorWeighting::Max(labels) => {
                 let mut max_t: Option<f32> = None;
                 for label in labels {
-                    if let Some(&t) = snapshot.temperatures.get(label) {
-                        if !t.is_nan() && t > 0.0 {
-                            max_t = Some(max_t.map_or(t, |curr| curr.max(t)));
-                        }
+                    if let Some(&t) = snapshot.temperatures.get(label)
+                        && !t.is_nan()
+                        && t > 0.0
+                    {
+                        max_t = Some(max_t.map_or(t, |curr| curr.max(t)));
                     }
                 }
                 max_t
@@ -181,11 +189,12 @@ impl ThermalRegulator {
                     if w <= 0.0 {
                         continue;
                     }
-                    if let Some(&t) = snapshot.temperatures.get(label) {
-                        if !t.is_nan() && t > 0.0 {
-                            sum_val += t * w;
-                            sum_weight += w;
-                        }
+                    if let Some(&t) = snapshot.temperatures.get(label)
+                        && !t.is_nan()
+                        && t > 0.0
+                    {
+                        sum_val += t * w;
+                        sum_weight += w;
                     }
                 }
                 if sum_weight > 0.0 {
@@ -211,10 +220,11 @@ impl ThermalRegulator {
         let effective_temp = match resolved_temp {
             Some(t) => {
                 self.last_sane_temp = Some(t);
-                if let Some(prev_t) = self.last_temp {
-                    if dt_secs > 0.0 && !is_pause {
-                        self.temp_trend_c_per_sec = (t - prev_t) / dt_secs;
-                    }
+                if let Some(prev_t) = self.last_temp
+                    && dt_secs > 0.0
+                    && !is_pause
+                {
+                    self.temp_trend_c_per_sec = (t - prev_t) / dt_secs;
                 }
                 self.last_temp = Some(t);
                 self.time_since_valid_reading = Duration::ZERO;
@@ -222,7 +232,9 @@ impl ThermalRegulator {
             }
             None => {
                 self.time_since_valid_reading += dt;
-                if self.time_since_valid_reading > self.config.sensor_timeout || self.last_sane_temp.is_none() {
+                if self.time_since_valid_reading > self.config.sensor_timeout
+                    || self.last_sane_temp.is_none()
+                {
                     mode = RegulationMode::SensorFallback;
                     None
                 } else {
@@ -246,7 +258,8 @@ impl ThermalRegulator {
                 },
                 status_message: format!(
                     "FAIL-SAFE: Sensor reading missing for {:?}. Commanding safe duty: {}%",
-                    self.time_since_valid_reading, duty.value()
+                    self.time_since_valid_reading,
+                    duty.value()
                 ),
             };
         }
@@ -264,7 +277,8 @@ impl ThermalRegulator {
                     for i in 0..points.len() - 1 {
                         if temp >= points[i].0 && temp <= points[i + 1].0 {
                             let t_span = points[i + 1].0 - points[i].0;
-                            let d_span = (points[i + 1].1.value() as f32) - (points[i].1.value() as f32);
+                            let d_span =
+                                (points[i + 1].1.value() as f32) - (points[i].1.value() as f32);
                             let frac = (temp - points[i].0) / t_span;
                             duty_val = (points[i].1.value() as f32) + frac * d_span;
                             break;
@@ -300,7 +314,8 @@ impl ThermalRegulator {
                     let saturated_low = pid_out <= 0.0 && p_error < 0.0;
                     if !saturated_high && !saturated_low {
                         self.integral_term += p_error * dt_secs;
-                        self.integral_term = self.integral_term.clamp(-*max_integral, *max_integral);
+                        self.integral_term =
+                            self.integral_term.clamp(-*max_integral, *max_integral);
                     }
                 }
 
@@ -309,7 +324,6 @@ impl ThermalRegulator {
                 (self.config.speed_floor.value() as f32) + final_pid_out
             }
         };
-
 
         let mut target_duty_val = raw_duty_val;
         if target_duty_val < (self.config.speed_floor.value() as f32) {
@@ -322,25 +336,34 @@ impl ThermalRegulator {
         }
 
         // Apply slew rate limiting unless paused (so we jump immediately on wake)
-        if !is_pause && dt_secs > 0.0 {
-            if let Some(max_slew) = self.config.max_slew_rate_per_sec {
-                let max_change = max_slew * dt_secs;
-                let change = target_duty_val - (self.last_duty.value() as f32);
-                if change.abs() > max_change {
-                    target_duty_val = (self.last_duty.value() as f32) + change.signum() * max_change;
-                }
+        if !is_pause
+            && dt_secs > 0.0
+            && let Some(max_slew) = self.config.max_slew_rate_per_sec
+        {
+            let max_change = max_slew * dt_secs;
+            let change = target_duty_val - (self.last_duty.value() as f32);
+            if change.abs() > max_change {
+                target_duty_val = (self.last_duty.value() as f32) + change.signum() * max_change;
             }
         }
-
 
         let final_duty = FanDuty::new(target_duty_val.round() as u8).unwrap_or(self.last_duty);
         self.last_duty = final_duty;
 
-
         let status_msg = match mode {
-            RegulationMode::Normal => format!("Normal: {:.1}°C -> Duty {}%", temp, final_duty.value()),
-            RegulationMode::SpeedFloorActive => format!("SpeedFloor: {:.1}°C -> Clamped {}%", temp, final_duty.value()),
-            RegulationMode::PauseDetected => format!("PauseDetected (dt={:?}): Integral zeroed -> Duty {}%", dt, final_duty.value()),
+            RegulationMode::Normal => {
+                format!("Normal: {:.1}°C -> Duty {}%", temp, final_duty.value())
+            }
+            RegulationMode::SpeedFloorActive => format!(
+                "SpeedFloor: {:.1}°C -> Clamped {}%",
+                temp,
+                final_duty.value()
+            ),
+            RegulationMode::PauseDetected => format!(
+                "PauseDetected (dt={:?}): Integral zeroed -> Duty {}%",
+                dt,
+                final_duty.value()
+            ),
             RegulationMode::SensorFallback => unreachable!(),
         };
 
@@ -392,18 +415,20 @@ mod tests {
         assert!(step1.duty.value() > 20);
         assert_eq!(step1.mode, RegulationMode::Normal);
 
-
         // Further heating increases duty and integral accumulation
         snap.temperatures.insert("CPU".to_string(), 45.0); // 5°C above target 40.0
         let step2 = reg.step(&snap, Duration::from_secs(1));
         assert!(step2.duty.value() > step1.duty.value());
     }
 
-
     #[test]
     fn test_hotspot_sensor_weighting_with_partial_dropouts() {
         let mut cfg = default_test_config();
-        cfg.sensors = SensorWeighting::Max(vec!["CPU".to_string(), "GPU".to_string(), "Missing".to_string()]);
+        cfg.sensors = SensorWeighting::Max(vec![
+            "CPU".to_string(),
+            "GPU".to_string(),
+            "Missing".to_string(),
+        ]);
         let mut reg = ThermalRegulator::new(cfg).unwrap();
 
         let mut snap = DeviceSnapshot::default();
@@ -439,7 +464,6 @@ mod tests {
         let step = reg.step(&snap, Duration::from_secs(1));
         assert_eq!(step.duty.value(), 20);
         assert_eq!(step.mode, RegulationMode::SpeedFloorActive);
-
     }
 
     #[test]
@@ -499,4 +523,3 @@ mod tests {
         assert_eq!(step.duty.value(), 65);
     }
 }
-
