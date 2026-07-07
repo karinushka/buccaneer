@@ -49,59 +49,44 @@ impl Regulator {
     pub fn tick(&mut self, elapsed: Duration) {
         const MAX_SAMPLES: usize = 90;
 
-        let (mut temp, mut rpm) = match self.device.lock().unwrap().read_snapshot() {
-            Ok(snap) => {
-                let t = snap
-                    .temperatures
-                    .values()
-                    .copied()
-                    .next()
-                    .unwrap_or(0.0) as f64;
-                let r = snap.fan_rpms.values().copied().next().unwrap_or(0) as u64;
-                (t, r)
+        let last_time = self.temp_history.last().unwrap_or(&(0.0, 0.0)).0;
+
+        let snap = match self.device.lock().unwrap().read_snapshot() {
+            Ok(s) => s,
+            Err(e) => {
+                warn!("Failed to read snapshot from {}: {}", self.device_name, e);
+                crate::cooler::DeviceSnapshot::default()
             }
-            Err(_) => (0.0, 0),
         };
 
-        if temp == 0.0 && !self.temp_history.is_empty() {
-            temp = self.temp_history.last().unwrap().1;
-        }
-        if rpm == 0 && !self.fan_history.is_empty() {
-            rpm = *self.fan_history.last().unwrap();
+        let step = self.engine.step(&snap, elapsed);
+        let fan_duty = step.duty.value() as u8;
+        let last_fan_duty = *self.fan_history.last().unwrap_or(&20) as u8;
+
+        if last_fan_duty != fan_duty {
+            let mut duties = HashMap::new();
+            for label in &self.fan_labels {
+                duties.insert(label.clone(), step.duty);
+            }
+            if let Err(err) = self.device.lock().unwrap().apply_duties(&duties) {
+                error!("Failed to set fan duty on {}: {}", self.device_name, err);
+            }
         }
 
-        let next_idx = self
-            .temp_history
-            .last()
-            .map(|(idx, _)| idx + 1.0)
-            .unwrap_or(0.0);
-        self.temp_history.push((next_idx, temp));
-        if self.temp_history.len() > MAX_SAMPLES {
+        if self.temp_history.len() >= MAX_SAMPLES {
             self.temp_history.remove(0);
-        }
-
-        self.fan_history.push(rpm);
-        if self.fan_history.len() > MAX_SAMPLES {
             self.fan_history.remove(0);
         }
 
-        let snap_res = {
-            let mut dev = self.device.lock().unwrap();
-            dev.read_snapshot()
-        };
-
-        if let Ok(snap) = snap_res {
-            let step = self.engine.step(&snap, elapsed);
-            let mut duties = HashMap::new();
-            for fan_label in &self.fan_labels {
-                duties.insert(fan_label.clone(), step.duty);
-            }
-            let mut dev = self.device.lock().unwrap();
-            let _ = dev.apply_duties(&duties);
-        }
+        let temp_val = step.effective_temp.unwrap_or(0.0);
+        self.temp_history.push((
+            last_time + 1000.0 * elapsed.as_secs_f64(),
+            temp_val as f64,
+        ));
+        self.fan_history.push(fan_duty as u64);
     }
-
 }
+
 
 
 pub struct ThermalDaemon;
