@@ -292,15 +292,24 @@ impl ThermalRegulator {
                 };
                 self.last_pid_temp = Some(temp);
 
+                let pid_out = *kp * p_error + *ki * self.integral_term + *kd * d_error;
+
                 if !is_pause && dt_secs > 0.0 {
-                    self.integral_term += p_error * dt_secs;
-                    self.integral_term = self.integral_term.clamp(-*max_integral, *max_integral);
+                    let max_headroom = 100.0 - (self.config.speed_floor.value() as f32);
+                    let saturated_high = pid_out >= max_headroom && p_error > 0.0;
+                    let saturated_low = pid_out <= 0.0 && p_error < 0.0;
+                    if !saturated_high && !saturated_low {
+                        self.integral_term += p_error * dt_secs;
+                        self.integral_term = self.integral_term.clamp(-*max_integral, *max_integral);
+                    }
                 }
 
-                let pid_out = *kp * p_error + *ki * self.integral_term + *kd * d_error;
-                pid_out
+                // Re-calculate PID output with the updated (or not) integral term
+                let final_pid_out = *kp * p_error + *ki * self.integral_term + *kd * d_error;
+                (self.config.speed_floor.value() as f32) + final_pid_out
             }
         };
+
 
         let mut target_duty_val = raw_duty_val;
         if target_duty_val < (self.config.speed_floor.value() as f32) {
@@ -377,7 +386,7 @@ mod tests {
     fn test_normal_pid_response() {
         let mut reg = ThermalRegulator::new(default_test_config()).unwrap();
         let mut snap = DeviceSnapshot::default();
-        snap.temperatures.insert("CPU".to_string(), 50.0); // 10°C above target 40.0
+        snap.temperatures.insert("CPU".to_string(), 42.0); // 2°C above target 40.0
 
         let step1 = reg.step(&snap, Duration::from_secs(1));
         assert!(step1.duty.value() > 20);
@@ -385,10 +394,11 @@ mod tests {
 
 
         // Further heating increases duty and integral accumulation
-        snap.temperatures.insert("CPU".to_string(), 55.0);
+        snap.temperatures.insert("CPU".to_string(), 45.0); // 5°C above target 40.0
         let step2 = reg.step(&snap, Duration::from_secs(1));
         assert!(step2.duty.value() > step1.duty.value());
     }
+
 
     #[test]
     fn test_hotspot_sensor_weighting_with_partial_dropouts() {
