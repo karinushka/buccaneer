@@ -1,183 +1,136 @@
 # Buccaneer Fan Controller
 
-This project provides a command-line application written in Rust for controlling Corsair Hydro Platinum, Commander Pro, and Commander Core (including Commander Core XT and Commander ST) fan controllers. It implements a PID (Proportional-Integral-Derivative) controller to automatically regulate fan speeds based on a chosen target temperature, aiming to maintain optimal thermal performance for your system.
+Buccaneer is a decoupled system-wide thermal regulation engine and real-time TUI dashboard written in Rust. It regulates fan speeds and liquid cooling pumps on Corsair controllers (Hydro Platinum AIO, Commander Pro, and Commander Core/Core XT/ST series) based on arbitrary temperature inputs, supporting cross-device control loops over a local UNIX domain socket IPC architecture.
 
-## Features
-
-- **PID-based Temperature Regulation**: Dynamically adjusts fan duty cycles to maintain a user-defined target temperature.
-- **Corsair Device Support**: Compatible with Corsair Hydro Platinum AIO coolers, Commander Pro, and Commander Core / Core XT / ST fan controllers.
-
-- **Real-time Monitoring (TUI)**: Displays live temperature graphs, fan speeds, and device status through a text-based user interface (TUI).
-- **Configurable Parameters**: Allows setting target temperature and control loop delta (tick rate) via command-line arguments.
-- **Mock Device Mode**: Includes mock implementations for development and testing without physical hardware.
+ Buccaneer splits the system into two processes:
+- **The Daemon (`buccaneer daemon`)**: A background service that runs as a standalone daemon, driving sensors and fans. It features safe startup duty initialization, FS config hot-reloading with validation rollback, and an optional Prometheus exporter.
+- **The UI (`buccaneer ui`)**: A real-time terminal user interface (TUI) dashboard that connects via UNIX socket `/tmp/buccaneer.socket`. Features a 1-second auto-reconnection loop that stays active even if the daemon crashes or restarts.
 
 ![Animated screenshot of Buccaneer in operation.](images/screenshot.gif)
 
-## Supported Devices
+## Features
 
-- Corsair Hydro Platinum series AIO Coolers
-- Corsair Commander Pro fan controllers
-- Corsair Commander Core / Commander Core XT / Commander ST fan controllers
+- **Decoupled Thermal Grid**: Define control loops independently of hardware. Set case fans or radiator pumps on multiple different physical devices to react to a single coolant temperature sensor on another device (or host OS sensors).
+- **PID Control with Anti-Windup**: Integrates advanced anti-windup clamping to prevent fans from staying loud after system sleep/resume or prolonged periods of over-cooling.
+- **Proactive Stale Socket Probing**: The daemon validates UNIX socket status on startup, automatically unlinking stale/dead socket files and binding with strict `0600` owner-only file permissions.
+- **Live Config Hot-Reloading**: Debounces disk flushes (100ms) on configuration changes. If validation fails, it absorbs the error, logs a warning, and continues running on the last known good configuration.
+- **Prometheus Telemetry**: Includes an HTTP metrics server (`tiny_http`) to export sensor temperatures and fan duty percentages to Prometheus.
 
+---
 
 ## How It Works
 
-The application uses a PID (Proportional-Integral-Derivative) control loop to manage the cooling performance.
+Buccaneer organizes temperature sensors and fan actuators into a system-wide unified grid:
 
-1.  **Temperature Sensing**: It periodically reads temperature data from the connected Corsair devices.
-2.  **Error Calculation**: The difference between the current temperature and the desired `target` temperature is calculated.
-3.  **Fan Duty Adjustment**: The PID controller uses this error, its rate of change (derivative), and the accumulated error (integral) to determine the appropriate fan duty cycle. Fans are typically run at a base speed (e.g., 20%) and adjusted up to 100% based on the controller's output.
-4.  **Feedback Loop**: The new fan duty cycle is applied to the cooling devices, and the process repeats, continuously seeking to minimize the temperature error.
+1.  **Read (Unified Polling)**: The daemon polls all active hardware devices in parallel on every tick, prefixing local sensor names with their parent device name to construct a single `GlobalSystemSnapshot` (e.g. `Map["Front Cmdr/GPU Exhaust"] -> 39.5`).
+2.  **Evaluate**: Independent PID/Curve regulation loops evaluate their target speeds against this global snapshot.
+3.  **Write (Consolidated Batching)**: Loop outputs are aggregated into a per-device map (`Map[DeviceName, Map[FanLabel, FanDuty]]`). The daemon locks each device's mutex **exactly once** to execute a consolidated write batch.
 
-## Usage
+---
 
-### Prerequisites
+## Installation & Running
 
-- Rust toolchain (stable or nightly)
-- `hidapi` library (ensure necessary system dependencies for `hidapi` are installed, e.g., `libudev-dev` on Debian/Ubuntu, `hidapi` or `hidapi-libusb` on other systems).
+### Build the application
+```bash
+cargo build --release
+```
 
-### Building and Running
+### Running the Daemon
+Start the background controller service (it can be run in the background or foreground). To enable elevated privileges for HID USB access, run with `sudo` (or adjust your `/dev/hidraw*` group permissions).
 
-1.  **Clone the repository**:
+```bash
+# Run with default settings (loads buccaneer.toml, binds to /tmp/buccaneer.socket)
+buccaneer daemon
 
-    ```bash
-    git clone https://github.com/karinushka/buccaneer.git
-    cd buccaneer
-    ```
+# Run in mock mode (simulates devices and ticks in the foreground)
+buccaneer daemon --mock --debug
 
-2.  **Build the application**:
+# Run with custom socket path and CLI target override (set target to 38.0°C)
+buccaneer daemon --socket /tmp/my.socket --target 38
+```
 
-    ```bash
-    cargo build --release
-    ```
+### Running the TUI Client
+Start the frontend monitoring dashboard on the same machine. It does **not** require elevated privileges.
 
-3.  **(optional) Adjust permissions of your `/dev/hidraw*` devices**:
+```bash
+# Run using the default socket path
+buccaneer ui
 
-    ```bash
-    chgrp usb /dev/hidraw*
-    chmod 664 /dev/hidraw*
-    ```
+# Run with a custom socket path
+buccaneer ui --socket /tmp/my.socket
+```
 
-4.  **Run the application**:
-    If you do not have permissions to `/dev/hidraw*` device files, you may need elevated privileges (e.g., `sudo` on Linux) to access HID devices.
+---
 
-    ```bash
-    # Run with default settings (target temp 42°C, delta 5 seconds)
-    cargo run --release
+## Configuration File (`buccaneer.toml`)
 
-    # Set a custom target temperature (e.g., 38°C)
-    cargo run --release -- -t 38
-
-    # Set a custom delta (e.g., update every 10 seconds)
-    cargo run --release -- -d 10
-
-    # Run in mock device mode (for testing without hardware)
-    cargo run --release -- -m
-    ```
-
-### Command-line Arguments
-
-- `-c`, `--config <FILE>`: Path to the TOML configuration file. Default: `buccaneer.toml`.
-- `-t`, `--target <TEMPERATURE>`: Sets the target temperature in Celsius (0-100). Overrides the target defined in the configuration file.
-- `-d`, `--delta <SECONDS>`: Sets the delta between operational ticks in seconds (0-100). Overrides the delta defined in the configuration file.
-- `-m`, `--mock`: Runs the application in mock device mode. If mock devices are defined in the configuration, it will use them; otherwise, it loads default mocks.
-
-### Configuration File
-
-Buccaneer uses a TOML configuration file (defaulting to `buccaneer.toml` in the working directory) to define operational parameters and device relationships, avoiding hardcoded sensor-to-fan mappings.
-
-Here is an example `buccaneer.toml` showing all options:
+Buccaneer parses `buccaneer.toml` in the working directory. In the new schema, physical device hardware is defined separately from logical control loops:
 
 ```toml
-# Operational tick rate in seconds (how often the controller updates)
+# Operational tick rate in seconds (how often the control loop evaluates)
 delta = 5
 
-# Global target temperature in Celsius (default used if not specified per-device)
+# Global target temperature in Celsius (default setpoint used if omitted in loop)
 target = 42.0
 
-# List of devices to manage
-[[devices]]
-type = "HydroPlatinum"
-name = "H115i Platinum"
-target = 38.0  # Custom target temperature for this AIO cooler (optional)
-
-# Custom labels for the AIO cooler components (optional)
-temp_labels = { temp = "Coolant" }
-fan_labels = { fan1 = "Rad Fan Left", fan2 = "Rad Fan Right", pump = "Coolant Pump" }
-
+# 1. Hardware Devices list
 [[devices]]
 type = "CommanderPro"
-name = "Commander PRO"
-# For Commander Pro, you map specific sensors to specific lists of fans.
-# You can define multiple regulators (sensor-to-fans mappings) per device.
-regulators = [
-    # Radiator temperature sensor (0) controls fans 0, 1, and 2
-    { sensor = 0, fans = [0, 1, 2], target = 38.0 },
-    # Case exhaust temperature sensor (1) controls case fan 3
-    { sensor = 1, fans = [3] } # Uses the global target of 42.0
-]
-
-# Custom labels for the Commander Pro components (optional)
-# Note: keys must be strings representing the sensor/fan indices
+name = "Front Cmdr"
 temp_labels = { "0" = "Radiator Temp", "1" = "GPU Exhaust" }
-fan_labels = { "0" = "Rad Pull 1", "1" = "Rad Pull 2", "2" = "Rad Pull 3", "3" = "Rear Exhaust" }
+fan_labels = { "0" = "Rad Pull 1", "1" = "Rad Pull 2", "2" = "Rad Pull 3" }
 
 [[devices]]
 type = "CommanderCore"
-name = "iCUE Commander CORE XT"
-# Optional: explicitly specify whether device has an integrated pump (defaults to auto-detect from name)
-has_pump = false
-regulators = [
-    { sensor = 0, fans = [0, 1, 2], target = 38.0 },
-    { sensor = 1, fans = [3, 4, 5] }
+name = "Core XT"
+fan_labels = { "0" = "Pump Speed", "1" = "Rad Push 1" }
+
+# 2. Decoupled Loops list (Cross-device control loops!)
+[[loops]]
+name = "Liquid GPU Loop"
+target = 38.0
+# Reads temperature from Front Cmdr's radiator temp sensor!
+sensors = ["Front Cmdr/Radiator Temp"]
+# Drives fans on BOTH Front Cmdr and Core XT controllers!
+fans = [
+    "Front Cmdr/Rad Pull 1",
+    "Front Cmdr/Rad Pull 2",
+    "Front Cmdr/Rad Pull 3",
+    "Core XT/Rad Push 1"
 ]
-temp_labels = { "0" = "Front Intake Temp", "1" = "Top Exhaust Temp" }
-fan_labels = { "0" = "Front 1", "1" = "Front 2", "2" = "Front 3", "3" = "Top 1", "4" = "Top 2", "5" = "Rear" }
+speed_floor = 20        # Minimum fan speed percentage
+fail_safe_duty = 100    # Emergency fan speed if sensor times out
 
-# You can also define mock devices for dry-run testing/development
-
-[[devices]]
-type = "MockHydro"
-name = "Mock Hydro Platinum"
-temp = 3500         # Initial temperature in hundredths of °C (35.00°C)
-change_high = 50    # Duty cycle threshold above which temp decreases
-change_low = 30     # Duty cycle threshold below which temp increases
-target = 40.0
-temp_labels = { temp = "AIO Liquid" }
-fan_labels = { fan1 = "Radiator Left", fan2 = "Radiator Right", pump = "Coolant Pump" }
+# 3. Prometheus Telemetry configuration
+[metrics]
+enabled = true
+port = 9940
 ```
 
+---
 
-### TUI Controls
+## TUI Controls
 
-- `q`: Quit the application.
-- `Tab`: Cycle focus between multiple `Regulator` instances (switches focus between Commander Pro and HydroPlatinum devices).
-- `j`: Decrease the target temperature for the focused regulator.
-- `k`: Increase the target temperature for the focused regulator.
+- `q`: Close the TUI client (exits the dashboard immediately, leaving the background daemon running safely).
+- `Tab`: Cycle focus between multiple active regulation loops.
+- `j`: Decrease target setpoint temperature by 1°C for the focused loop (sends `SetTarget` command to the daemon).
+- `k`: Increase target setpoint temperature by 1°C for the focused loop.
 
-## Code Structure
+---
 
-- **`src/main.rs`**: The main application entry point. It parses command-line arguments, initializes devices (or mock devices), sets up the PID controllers, and manages the TUI.
-- **`src/cooler.rs`**: Defines the core traits (`Cooler` and `Sensor`) for abstracting cooling device interactions. It also contains the `open_device` function for discovering HID devices and a `MockCooler` for testing.
-- **`src/hydro_platinum.rs`**: Implements the `Cooler` and `Sensor` traits for Corsair Hydro Platinum devices, handling their specific communication protocols and commands. It also includes a `MockHydroDevice`.
-- **`src/commander_pro.rs`**: Implements the `Cooler` and `Sensor` traits for Corsair Commander Pro devices, managing their unique commands and responses. It includes a `MockCommanderDevice` for testing.
-- **`src/commander_core.rs`**: Implements the `Cooler` and `Sensor` traits for Corsair Commander Core, Commander Core XT, and Commander ST devices, handling multi-packet endpoint reads/writes and caching. It includes a `MockCommanderCoreDevice` for testing.
+## Code Architecture
 
+- **`src/main.rs`**: Clean 100-line CLI orchestrator routing CLI commands (`buccaneer daemon` or `buccaneer ui`).
+- **`src/ipc.rs`**: The authoritative home for the IPC protocol schemas (`ServerMessage`, `ClientMessage`, `AppState`, `RegulatorState`) and stream reader/writer utilities.
+- **`src/daemon.rs`**: Implements the background controller daemon. Polls devices to build global snapshots, ticks independent loop engines, and consolidated duty writes.
+- **`src/tui.rs`**: Implements the Ratatui monitoring dashboard. Handles the resilient 1-second auto-reconnection loop.
+- **`src/config.rs`**: Autonomous config engine. Parses TOML loops, merges CLI overrides, and debounces hot-reloads.
+- **`src/regulator.rs`**: In-memory regulation loop engine (PID mathematics, hotspot tracking, and anti-windup checks).
+- **`src/cooler.rs`**: The hardware abstraction layer trait (`CoolingDevice`) and bulk snapshot payloads.
+- **`src/telemetry.rs`**: Prometheus HTTP metrics server.
 
-## Dependencies
-
-This project relies on the following Rust crates:
-
-- [`hidapi`](<https://www.google.com/search?q=%5Bhttps://crates.io/crates/hidapi%5D(https://crates.io/crates/hidapi)>): For interacting with HID (Human Interface Device) USB devices.
-- [`clap`](<https://www.google.com/search?q=%5Bhttps://crates.io/crates/clap%5D(https://crates.io/crates/clap)>): A powerful command-line argument parser.
-- [`ratatui`](<https://www.google.com/search?q=%5Bhttps://crates.io/crates/ratatui%5D(https://crates.io/crates/ratatui)>): A library for building text-based user interfaces (TUIs).
-- [`log`](<https://www.google.com/search?q=%5Bhttps://crates.io/crates/log%5D(https://crates.io/crates/log)>): A logging facade.
-- [`env_logger`](<https://www.google.com/search?q=%5Bhttps://crates.io/crates/env_logger%5D(https://crates.io/crates/env_logger)>): An opinionated `log` implementation.
+---
 
 ## License
 
 This project is licensed under the MIT license - see the `LICENSE.txt` file for details.
-
-## Contributing
-
-Contributions are welcome\! Please feel free to open issues or submit pull requests.
