@@ -10,6 +10,7 @@ use ratatui::{
     symbols::Marker,
     widgets::{Axis, Block, BorderType, Chart, Dataset, Paragraph, Sparkline},
 };
+use std::collections::HashMap;
 use std::io::BufReader;
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{self, Receiver};
@@ -34,6 +35,7 @@ impl FrontendDashboard {
         let mut rx_opt: Option<Receiver<ServerMessage>> = None;
         let mut last_connect_attempt = Instant::now() - Duration::from_secs(5); // Try immediately
         let mut offline_msg = "Connecting to daemon...".to_string();
+        let mut optimistic_targets: HashMap<usize, (f32, Instant)> = HashMap::new();
 
         loop {
             // Step 1: Resilient Reconnection Loop
@@ -74,6 +76,12 @@ impl FrontendDashboard {
                 while let Ok(msg) = rx.try_recv() {
                     match msg {
                         ServerMessage::StateSnapshot(state) => {
+                            optimistic_targets.retain(|&idx, entry| {
+                                let (val, ts) = *entry;
+                                let expired = ts.elapsed() >= Duration::from_millis(1500);
+                                let caught_up = idx < state.regulators.len() && state.regulators[idx].target == val;
+                                !expired && !caught_up
+                            });
                             app_state = Some(state);
                             offline_msg = String::new();
                         }
@@ -112,7 +120,8 @@ impl FrontendDashboard {
                         let constraints = vec![Constraint::Fill(1); regulators_len];
                         let stripes = Layout::vertical(constraints).split(main_area);
                         for i in 0..regulators_len {
-                            render_regulator(frame, stripes[i], &state.regulators[i], focus == i);
+                            let opt_target = optimistic_targets.get(&i).map(|&(val, _)| val);
+                            render_regulator(frame, stripes[i], &state.regulators[i], focus == i, opt_target);
                         }
                     } else {
                         let p = Paragraph::new("No active cooling loops found in daemon.")
@@ -146,12 +155,18 @@ impl FrontendDashboard {
                         if let (Some(stream), Some(state)) = (&mut stream_opt, &app_state)
                             && focus < state.regulators.len()
                         {
-                            let current_target = state.regulators[focus].target;
+                            let current_base = optimistic_targets
+                                .get(&focus)
+                                .map(|&(val, _)| val)
+                                .unwrap_or(state.regulators[focus].target);
+                            let new_target = current_base - 1.0;
+                            optimistic_targets.insert(focus, (new_target, Instant::now()));
+
                             let _ = send_message(
                                 stream,
                                 &ClientMessage::SetTarget {
                                     regulator_idx: focus,
-                                    target: current_target - 1.0,
+                                    target: new_target,
                                 },
                             );
                         }
@@ -160,12 +175,18 @@ impl FrontendDashboard {
                         if let (Some(stream), Some(state)) = (&mut stream_opt, &app_state)
                             && focus < state.regulators.len()
                         {
-                            let current_target = state.regulators[focus].target;
+                            let current_base = optimistic_targets
+                                .get(&focus)
+                                .map(|&(val, _)| val)
+                                .unwrap_or(state.regulators[focus].target);
+                            let new_target = current_base + 1.0;
+                            optimistic_targets.insert(focus, (new_target, Instant::now()));
+
                             let _ = send_message(
                                 stream,
                                 &ClientMessage::SetTarget {
                                     regulator_idx: focus,
-                                    target: current_target + 1.0,
+                                    target: new_target,
                                 },
                             );
                         }
@@ -180,7 +201,13 @@ impl FrontendDashboard {
 
 // --- Rendering Helpers (Frontend only) ---
 
-fn render_regulator(frame: &mut Frame, area: Rect, state: &RegulatorState, focused: bool) {
+fn render_regulator(
+    frame: &mut Frame,
+    area: Rect,
+    state: &RegulatorState,
+    focused: bool,
+    opt_target: Option<f32>,
+) {
     let border_color = if focused { Color::Blue } else { Color::White };
     let main_block = Block::bordered()
         .border_type(BorderType::Double)
@@ -194,7 +221,7 @@ fn render_regulator(frame: &mut Frame, area: Rect, state: &RegulatorState, focus
     let [left_top, left_bottom] =
         Layout::vertical(vec![Constraint::Percentage(80), Constraint::Percentage(20)]).areas(left);
 
-    render_temp_graph(frame, left_top, state);
+    render_temp_graph(frame, left_top, state, opt_target);
     render_fan_speed(frame, left_bottom, state);
     render_status(frame, right, state);
 }
@@ -222,8 +249,8 @@ fn render_fan_speed(frame: &mut Frame, rect: Rect, state: &RegulatorState) {
     frame.render_widget(sparkline, rect);
 }
 
-fn render_temp_graph(frame: &mut Frame, rect: Rect, state: &RegulatorState) {
-    let target = state.target;
+fn render_temp_graph(frame: &mut Frame, rect: Rect, state: &RegulatorState, opt_target: Option<f32>) {
+    let target = opt_target.unwrap_or(state.target);
     let y_min = (target - 10.0).max(0.0) as f64;
     let y_max = (target + 10.0).min(100.0) as f64;
     let y_min_label = format!("{:.0}", y_min);
@@ -292,7 +319,7 @@ mod tests {
 
         terminal
             .draw(|frame| {
-                render_regulator(frame, frame.area(), &state, true);
+                render_regulator(frame, frame.area(), &state, true, None);
             })
             .unwrap();
 

@@ -230,9 +230,7 @@ impl ThermalDaemon {
                             regulators[regulator_idx].engine.set_target_temp(target);
                             current_app_state.regulators[regulator_idx].target = target;
                             state_changed = true;
-                            if debug_mode {
-                                info!("[DEBUG] Client set target for loop {} to {:.2}°C", regulator_idx, target);
-                            }
+                            debug!("Client set target for loop {} to {:.2}°C", regulator_idx, target);
                         }
                     }
                     ClientMessage::GetState => {
