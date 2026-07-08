@@ -1,8 +1,9 @@
-use log::debug;
-use std::collections::HashMap;
 
+
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use std::thread;
 
 use crate::cooler::{Cooler, CoolingDevice, DeviceSnapshot, FanDuty};
 use crate::error::{BuccaneerError, BuccaneerResult};
@@ -80,11 +81,19 @@ impl<C: Cooler + 'static> CommanderCore<C> {
         cooler.write(&buf[..])?;
 
         let mut output = vec![0u8; CORE_REPORT_LENGTH];
+        let start = Instant::now();
+        let timeout = Duration::from_secs(2);
         loop {
             let n = cooler.read(&mut output[..])?;
             if n == 0 {
-                debug!("Short read from Commander Core device!");
-                break;
+                if start.elapsed() >= timeout {
+                    return Err(BuccaneerError::Protocol(format!(
+                        "Timeout waiting for response from Commander Core for command {:02x}",
+                        command[0]
+                    )));
+                }
+                thread::sleep(Duration::from_millis(5));
+                continue;
             }
             if output[0] == 0x00 {
                 if output[1] != command[0] {
@@ -98,6 +107,7 @@ impl<C: Cooler + 'static> CommanderCore<C> {
         }
         Ok(output)
     }
+
 
     /// Reads multi-packet endpoint data from the Commander Core.
     fn read_data(cooler: &mut C, mode: &[u8], data_type: &[u8]) -> BuccaneerResult<Vec<u8>> {
@@ -213,6 +223,9 @@ impl<C: Cooler + 'static> CommanderCore<C> {
         };
 
         inner.with_wake(|in_ref| {
+            // Safety reset: close endpoint in case it was left open by a previous crashed process
+            let _ = CommanderCore::send_command(&mut in_ref.cooler, &CMD_CLOSE_ENDPOINT, None);
+
             let res = CommanderCore::send_command(&mut in_ref.cooler, &CMD_GET_FIRMWARE, None)?;
             if res.len() >= 6 {
                 in_ref.fw_version = format!("{}.{}.{}", res[3], res[4], res[5]);
@@ -250,8 +263,16 @@ impl<C: Cooler + 'static> CommanderCore<C> {
                 }
             }
 
+            log::info!(
+                "Commander Core XT initialized: Firmware={}, Connected Fans: {:?}, Connected Temps: {:?}",
+                in_ref.fw_version,
+                in_ref.connected_fans,
+                in_ref.connected_temps
+            );
+
             Ok(())
         })?;
+
 
         Ok(CommanderCore {
             inner: Arc::new(Mutex::new(inner)),

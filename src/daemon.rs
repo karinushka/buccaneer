@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
-use log::{error, info, warn};
+use log::{debug, error, info, warn};
 use std::io::BufReader;
 use std::os::unix::net::UnixStream;
 use crate::cooler::CoolingDevice;
@@ -249,6 +249,8 @@ impl ThermalDaemon {
                 let elapsed = last_tick.elapsed();
                 last_tick = Instant::now();
 
+                debug!("Control loop tick: elapsed={:?}", elapsed);
+
                 // 1. Read: Get global snapshot
                 let global_snap = get_global_snapshot(&devices);
 
@@ -296,14 +298,13 @@ impl ThermalDaemon {
                     *lock = Some(current_app_state.clone());
                 }
 
-                if debug_mode {
-                    for reg in &current_app_state.regulators {
-                        info!("[DEBUG] {}: Target={:.1}°C | {}", reg.name, reg.target, reg.status_text);
-                    }
+                for reg in &current_app_state.regulators {
+                    debug!("{}: Target={:.1}°C | {}", reg.name, reg.target, reg.status_text);
                 }
 
                 state_changed = true;
             }
+
 
             if state_changed {
                 // Broadcast to all connected clients
