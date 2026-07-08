@@ -118,6 +118,10 @@ struct TomlLoopConfig {
     pub fans: Vec<String>,
     pub speed_floor: Option<u8>,
     pub fail_safe_duty: Option<u8>,
+    pub kp: Option<f32>,
+    pub ki: Option<f32>,
+    pub kd: Option<f32>,
+    pub max_integral: Option<f32>,
 }
 
 // --- Public Domain Specifications (The Seam) ---
@@ -554,15 +558,20 @@ impl ConfigManager {
             let speed_floor = FanDuty::new(loop_cfg.speed_floor.unwrap_or(20))?;
             let fail_safe_duty = FanDuty::new(loop_cfg.fail_safe_duty.unwrap_or(100))?;
 
+            let kp = loop_cfg.kp.unwrap_or(8.0);
+            let ki = loop_cfg.ki.unwrap_or(0.4);
+            let kd = loop_cfg.kd.unwrap_or(4.0);
+            let max_integral = loop_cfg.max_integral.unwrap_or(200.0);
+
             let engine_config = RegulatorConfig {
                 name: loop_cfg.name.clone(),
                 sensors: sensor_weighting,
                 strategy: RegulationStrategy::Pid {
-                    kp: 8.0,
-                    ki: 0.4,
-                    kd: 4.0,
+                    kp,
+                    ki,
+                    kd,
                     setpoint: target_val,
-                    max_integral: 50.0,
+                    max_integral,
                 },
                 speed_floor,
                 fail_safe_duty,
@@ -619,7 +628,7 @@ impl ConfigManager {
                     ki: 0.4,
                     kd: 4.0,
                     setpoint: target_val,
-                    max_integral: 50.0,
+                    max_integral: 200.0,
                 },
                 speed_floor: FanDuty::new(20).unwrap(),
                 fail_safe_duty: FanDuty::new(100).unwrap(),
@@ -701,6 +710,49 @@ mod tests {
         assert_eq!(initial.devices.len(), 1);
         assert_eq!(initial.loops.len(), 1);
         assert_eq!(initial.loops[0].target_temp, 50.0);
+    }
+
+    #[test]
+    fn test_custom_pid_parameters_parsing() {
+        let (_guard, dir_path) = create_temp_dir();
+        let config_path = dir_path.join("test_custom_pid.toml");
+        let toml_content = r#"
+            target = 40.0
+            [[devices]]
+            type = "MockHydro"
+            name = "TestHydro"
+            temp = 4000
+            change_high = 50
+            change_low = 30
+
+            [[loops]]
+            name = "Test Loop"
+            sensors = ["TestHydro/Liquid"]
+            fans = ["TestHydro/Top Fan"]
+            kp = 10.0
+            ki = 0.5
+            kd = 5.0
+            max_integral = 150.0
+        "#;
+        fs::write(&config_path, toml_content).unwrap();
+
+        let overrides = CliOverrides {
+            target_temp: None,
+            delta_secs: None,
+            mock_mode: true,
+        };
+
+        let initial = ConfigManager::load_only(&config_path, overrides).unwrap();
+        assert_eq!(initial.loops.len(), 1);
+        let spec = &initial.loops[0];
+        if let RegulationStrategy::Pid { kp, ki, kd, max_integral, .. } = spec.engine_config.strategy {
+            assert_eq!(kp, 10.0);
+            assert_eq!(ki, 0.5);
+            assert_eq!(kd, 5.0);
+            assert_eq!(max_integral, 150.0);
+        } else {
+            panic!("Expected PID strategy");
+        }
     }
 
     #[test]

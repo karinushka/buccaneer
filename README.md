@@ -100,6 +100,10 @@ fans = [
 ]
 speed_floor = 20        # Minimum fan speed percentage
 fail_safe_duty = 100    # Emergency fan speed if sensor times out
+kp = 8.0                # Proportional gain (Optional, defaults to 8.0)
+ki = 0.4                # Integral gain (Optional, defaults to 0.4)
+kd = 4.0                # Derivative gain (Optional, defaults to 4.0)
+max_integral = 200.0    # Integrator windup limit (Optional, defaults to 200.0)
 
 # 3. Prometheus Telemetry configuration
 [metrics]
