@@ -123,6 +123,8 @@ pub trait Cooler: Send {
     /// # Returns
     /// A `Result` indicating success or an error string if a read operation fails.
     fn clear_enqueued_reports(&mut self) -> BuccaneerResult<()> {
+        // Sleep briefly to allow any in-flight USB packets to land in the OS buffer
+        thread::sleep(Duration::from_millis(15));
         let mut buf = [0u8; REPORT_MAX_LENGTH];
         while 0 != self.read(&mut buf[..])? {
             debug!("Flushing reports...");

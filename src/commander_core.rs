@@ -27,12 +27,14 @@ const MODE_GET_TEMPS: [u8; 1] = [0x21];
 const MODE_CONNECTED_SPEEDS: [u8; 1] = [0x1a];
 const MODE_HW_SPEED_MODE: [u8; 2] = [0x60, 0x6d];
 const MODE_HW_FIXED_PERCENT: [u8; 2] = [0x61, 0x6d];
+const MODE_LED_COUNT: [u8; 1] = [0x20];
 
 const DATA_TYPE_SPEEDS: [u8; 2] = [0x06, 0x00];
 const DATA_TYPE_TEMPS: [u8; 2] = [0x10, 0x00];
 const DATA_TYPE_CONNECTED_SPEEDS: [u8; 2] = [0x09, 0x00];
 const DATA_TYPE_HW_SPEED_MODE: [u8; 2] = [0x03, 0x00];
 const DATA_TYPE_HW_FIXED_PERCENT: [u8; 2] = [0x04, 0x00];
+const DATA_TYPE_LED_COUNT: [u8; 2] = [0x0f, 0x00];
 
 const FAN_MODE_FIXED_PERCENT: u8 = 0x00;
 
@@ -97,10 +99,12 @@ impl<C: Cooler + 'static> CommanderCore<C> {
             }
             if output[0] == 0x00 {
                 if output[1] != command[0] {
-                    return Err(BuccaneerError::Protocol(format!(
-                        "Response byte {:02x} does not match command {:02x}",
-                        output[1], command[0]
-                    )));
+                    log::warn!(
+                        "Discarding mismatched packet: expected {:02x}, got {:02x}",
+                        command[0],
+                        output[1]
+                    );
+                    continue;
                 }
                 break;
             }
@@ -112,10 +116,19 @@ impl<C: Cooler + 'static> CommanderCore<C> {
     /// Reads multi-packet endpoint data from the Commander Core.
     fn read_data(cooler: &mut C, mode: &[u8], data_type: &[u8]) -> BuccaneerResult<Vec<u8>> {
         Self::send_command(cooler, &CMD_OPEN_ENDPOINT, Some(mode))?;
-        let raw_data = Self::send_command(cooler, &CMD_READ_INITIAL, None)?;
-        let more_raw_data = Self::send_command(cooler, &CMD_READ_MORE, None)?;
-        let final_raw_data = Self::send_command(cooler, &CMD_READ_FINAL, None)?;
-        Self::send_command(cooler, &CMD_CLOSE_ENDPOINT, None)?;
+        thread::sleep(Duration::from_millis(5));
+
+        let result: BuccaneerResult<(Vec<u8>, Vec<u8>, Vec<u8>)> = (|| {
+            let raw_data = Self::send_command(cooler, &CMD_READ_INITIAL, None)?;
+            let more_raw_data = Self::send_command(cooler, &CMD_READ_MORE, None)?;
+            let final_raw_data = Self::send_command(cooler, &CMD_READ_FINAL, None)?;
+            Ok((raw_data, more_raw_data, final_raw_data))
+        })();
+
+        let close_res = Self::send_command(cooler, &CMD_CLOSE_ENDPOINT, None);
+
+        let (raw_data, more_raw_data, final_raw_data) = result?;
+        close_res?;
 
         if raw_data.len() < 5 || &raw_data[3..5] != data_type {
             return Err(BuccaneerError::Protocol(format!(
@@ -149,29 +162,35 @@ impl<C: Cooler + 'static> CommanderCore<C> {
     ) -> BuccaneerResult<()> {
         Self::read_data(cooler, mode, data_type)?;
         Self::send_command(cooler, &CMD_OPEN_ENDPOINT, Some(mode))?;
+        thread::sleep(Duration::from_millis(5));
 
-        let data_len = data.len();
-        let mut data_start_index = 0;
-        while data_start_index < data_len {
-            if data_start_index == 0 {
-                let packet_data_len = (CORE_REPORT_LENGTH - 9).min(data_len);
-                let mut buf = vec![0u8; 4 + data_type.len() + packet_data_len];
-                let total_len = (data_len + data_type.len()) as u16;
-                buf[0..2].copy_from_slice(&total_len.to_le_bytes());
-                buf[4..4 + data_type.len()].copy_from_slice(data_type);
-                buf[4 + data_type.len()..].copy_from_slice(&data[0..packet_data_len]);
+        let result: BuccaneerResult<()> = (|| {
+            let data_len = data.len();
+            let mut data_start_index = 0;
+            while data_start_index < data_len {
+                if data_start_index == 0 {
+                    let packet_data_len = (CORE_REPORT_LENGTH - 9).min(data_len);
+                    let mut buf = vec![0u8; 4 + data_type.len() + packet_data_len];
+                    let total_len = (data_len + data_type.len()) as u16;
+                    buf[0..2].copy_from_slice(&total_len.to_le_bytes());
+                    buf[4..4 + data_type.len()].copy_from_slice(data_type);
+                    buf[4 + data_type.len()..].copy_from_slice(&data[0..packet_data_len]);
 
-                Self::send_command(cooler, &CMD_WRITE, Some(&buf))?;
-                data_start_index += packet_data_len;
-            } else {
-                let packet_data_len = (CORE_REPORT_LENGTH - 3).min(data_len - data_start_index);
-                let slice = &data[data_start_index..data_start_index + packet_data_len];
-                Self::send_command(cooler, &CMD_WRITE_MORE, Some(slice))?;
-                data_start_index += packet_data_len;
+                    Self::send_command(cooler, &CMD_WRITE, Some(&buf))?;
+                    data_start_index += packet_data_len;
+                } else {
+                    let packet_data_len = (CORE_REPORT_LENGTH - 3).min(data_len - data_start_index);
+                    let slice = &data[data_start_index..data_start_index + packet_data_len];
+                    Self::send_command(cooler, &CMD_WRITE_MORE, Some(slice))?;
+                    data_start_index += packet_data_len;
+                }
             }
-        }
+            Ok(())
+        })();
 
-        Self::send_command(cooler, &CMD_CLOSE_ENDPOINT, None)?;
+        let close_res = Self::send_command(cooler, &CMD_CLOSE_ENDPOINT, None);
+        result?;
+        close_res?;
         Ok(())
     }
 
@@ -233,6 +252,12 @@ impl<C: Cooler + 'static> CommanderCore<C> {
                 in_ref.fw_version = "0.0.0".to_string();
             }
 
+            let _ = CommanderCore::read_data(
+                &mut in_ref.cooler,
+                &MODE_LED_COUNT,
+                &DATA_TYPE_LED_COUNT,
+            )?;
+
             let res = CommanderCore::read_data(
                 &mut in_ref.cooler,
                 &MODE_CONNECTED_SPEEDS,
@@ -262,6 +287,13 @@ impl<C: Cooler + 'static> CommanderCore<C> {
                     in_ref.connected_temps.push(false);
                 }
             }
+
+            // Verify speed control register access (will return Protocol error if locked)
+            let _ = CommanderCore::read_data(
+                &mut in_ref.cooler,
+                &MODE_HW_SPEED_MODE,
+                &DATA_TYPE_HW_SPEED_MODE,
+            )?;
 
             log::info!(
                 "Commander Core XT initialized: Firmware={}, Connected Fans: {:?}, Connected Temps: {:?}",
@@ -399,6 +431,7 @@ impl<C: Cooler + 'static> InnerCommanderCore<C> {
         F: FnOnce(&mut Self) -> BuccaneerResult<R>,
     {
         self.wake_device()?;
+        thread::sleep(Duration::from_millis(10));
         let result = f(self);
         let _ = self.sleep_device();
         result
@@ -544,6 +577,9 @@ impl<C: Cooler + 'static> CoolingDevice for CommanderCore<C> {
             )
         };
 
+        // Group fan channels by their target duty value
+        let mut duty_groups: HashMap<u8, Vec<u8>> = HashMap::new();
+
         for (idx, &active) in active_fans.iter().enumerate() {
             if active {
                 let fan_idx = idx as u8;
@@ -557,10 +593,18 @@ impl<C: Cooler + 'static> CoolingDevice for CommanderCore<C> {
                     .get(&label)
                     .or_else(|| duties.get(&format!("{}", fan_idx)));
                 if let Some(duty) = duty_opt {
-                    let _ = self.set_fans_duty(&[fan_idx], duty.value());
+                    duty_groups.entry(duty.value()).or_default().push(fan_idx);
                 }
             }
         }
+
+        // Apply consolidated duties per group
+        for (duty_val, fans_to_set) in duty_groups {
+            if !fans_to_set.is_empty() {
+                self.set_fans_duty(&fans_to_set, duty_val)?;
+            }
+        }
+
         Ok(())
     }
 }
@@ -689,6 +733,14 @@ impl Cooler for MockCommanderCoreDevice {
                         resp[5] = FAN_COUNT as u8;
                         for i in 0..FAN_COUNT {
                             resp[6 + i] = FAN_MODE_FIXED_PERCENT;
+                        }
+                    } else if mode.as_slice() == MODE_LED_COUNT {
+                        resp[3..5].copy_from_slice(&DATA_TYPE_LED_COUNT);
+                        resp[5] = FAN_COUNT as u8;
+                        for i in 0..FAN_COUNT {
+                            let offset = 6 + i * 4;
+                            resp[offset..offset + 2].copy_from_slice(&2u16.to_le_bytes()); // connected
+                            resp[offset + 2..offset + 4].copy_from_slice(&10u16.to_le_bytes()); // 10 leds
                         }
                     } else if mode.as_slice() == MODE_HW_FIXED_PERCENT {
                         resp[3..5].copy_from_slice(&DATA_TYPE_HW_FIXED_PERCENT);
