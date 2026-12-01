@@ -292,8 +292,9 @@ fn render_regulator(
     let inner = main_block.inner(area);
     frame.render_widget(main_block, area);
 
-    let [left, right] =
-        Layout::horizontal([Constraint::Fill(1), Constraint::Length(40)]).areas(inner);
+    let [left, right] = Layout::horizontal([Constraint::Fill(1), Constraint::Length(40)])
+        .spacing(1)
+        .areas(inner);
     let [left_top, left_bottom] =
         Layout::vertical([Constraint::Percentage(80), Constraint::Percentage(20)]).areas(left);
 
@@ -378,10 +379,13 @@ fn append_aligned_section(lines: &mut Vec<String>, header: &str, rows: &mut [(&s
 fn render_fan_speed(frame: &mut Frame, rect: Rect, state: &RegulatorState) {
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .title("Fan Speed");
+        .title("Fan Speed")
+        .title(format!("{}%", state.fan_history.last().unwrap_or(&0)));
+    let visible_width = usize::from(block.inner(rect).width);
+    let start = state.fan_history.len().saturating_sub(visible_width);
     let sparkline = Sparkline::default()
-        .block(block.title(format!("{}%", state.fan_history.last().unwrap_or(&0))))
-        .data(&state.fan_history)
+        .block(block)
+        .data(&state.fan_history[start..])
         .max(100)
         .style(Style::default().fg(Color::Yellow));
     frame.render_widget(sparkline, rect);
@@ -504,5 +508,29 @@ mod tests {
 
         assert_eq!(dashboard.compute_adjusted_target(1.0), Some((0, 100.0)));
         assert_eq!(dashboard.compute_adjusted_target(-150.0), Some((0, 0.0)));
+    }
+
+    #[test]
+    fn test_fan_speed_sparkline_shows_newest_samples_when_narrow() {
+        let mut history = vec![0u64; 20];
+        history.extend(std::iter::repeat_n(100u64, 10));
+        let state = RegulatorState {
+            name: "Loop".to_string(),
+            target: 40.0,
+            temp_history: vec![],
+            fan_history: history,
+            status_text: String::new(),
+            associated_devices: vec![],
+        };
+
+        // Total width 12 -> inner width 10; only the trailing 10 samples (all 100%) should render.
+        let mut terminal = Terminal::new(TestBackend::new(12, 3)).unwrap();
+        terminal
+            .draw(|frame| render_fan_speed(frame, frame.area(), &state))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        for x in 1..11 {
+            assert_eq!(buffer[(x, 1)].symbol(), "█");
+        }
     }
 }
