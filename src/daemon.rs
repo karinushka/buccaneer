@@ -164,10 +164,10 @@ impl ThermalDaemon {
         let mut last_tick = Instant::now();
 
         // Helper to collect a global snapshot from all devices
-        let get_global_snapshot = |devices_map: &HashMap<String, Arc<Mutex<dyn CoolingDevice>>>| -> crate::cooler::DeviceSnapshot {
+        let get_global_snapshot = |devices_map: &mut HashMap<String, Box<dyn CoolingDevice>>| -> crate::cooler::DeviceSnapshot {
             let mut global = crate::cooler::DeviceSnapshot::default();
             for (dev_name, dev) in devices_map {
-                if let Ok(snap) = dev.lock().unwrap().read_snapshot() {
+                if let Ok(snap) = dev.read_snapshot() {
                     for (sensor, temp) in snap.temperatures {
                         global.temperatures.insert(format!("{}/{}", dev_name, sensor), temp);
                     }
@@ -203,7 +203,7 @@ impl ThermalDaemon {
         };
 
         // Broadcast initial state
-        let global_snap = get_global_snapshot(&devices);
+        let global_snap = get_global_snapshot(&mut devices);
         let mut current_app_state = AppState {
             regulators: regulators
                 .iter()
@@ -284,7 +284,7 @@ impl ThermalDaemon {
                 debug!("Control loop tick: elapsed={:?}", elapsed);
 
                 // 1. Read: Get global snapshot
-                let global_snap = get_global_snapshot(&devices);
+                let global_snap = get_global_snapshot(&mut devices);
 
                 // 2. Evaluate and collect writes
                 let mut consolidated_duties: HashMap<
@@ -309,8 +309,8 @@ impl ThermalDaemon {
 
                 // 3. Write: Dispatch duties to devices
                 for (dev_name, duties) in consolidated_duties {
-                    if let Some(dev) = devices.get(&dev_name)
-                        && let Err(err) = dev.lock().unwrap().apply_duties(&duties)
+                    if let Some(dev) = devices.get_mut(&dev_name)
+                        && let Err(err) = dev.apply_duties(&duties)
                     {
                         error!("Failed to write duties to {}: {}", dev_name, err);
                     }

@@ -1,6 +1,6 @@
 use crate::commander_core::{CommanderCore, MockCommanderCoreDevice};
 use crate::commander_pro::{CommanderPro, MockCommanderDevice};
-use crate::cooler::{CoolingDevice, FanDuty, open_device};
+use crate::cooler::{CoolingDevice, FanDuty, open_device, split_qualified_name};
 use crate::error::{BuccaneerError, BuccaneerResult};
 use crate::hydro_platinum::{HydroPlatinum, MockHydroDevice};
 use crate::regulator::{RegulationStrategy, RegulatorConfig, SensorWeighting, ThermalRegulator};
@@ -11,8 +11,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -160,7 +160,7 @@ impl TomlDeviceConfig {
                 DeviceSpec::new(name, move || {
                     let dev = open_device(&open_name)?;
                     let hydro = HydroPlatinum::new(dev, temp_labels.clone(), fan_labels.clone())?;
-                    Ok(Arc::new(Mutex::new(hydro)))
+                    Ok(Box::new(hydro))
                 })
             }
             Self::CommanderPro {
@@ -173,7 +173,7 @@ impl TomlDeviceConfig {
                     let dev = open_device(&open_name)?;
                     let commander =
                         CommanderPro::new(dev, temp_labels.clone(), fan_labels.clone())?;
-                    Ok(Arc::new(Mutex::new(commander)))
+                    Ok(Box::new(commander))
                 })
             }
             Self::CommanderCore {
@@ -192,7 +192,7 @@ impl TomlDeviceConfig {
                         temp_labels.clone(),
                         fan_labels.clone(),
                     )?;
-                    Ok(Arc::new(Mutex::new(commander)))
+                    Ok(Box::new(commander))
                 })
             }
             Self::MockHydro {
@@ -205,7 +205,7 @@ impl TomlDeviceConfig {
             } => DeviceSpec::new(name, move || {
                 let mock_dev = MockHydroDevice::new(temp, change_high, change_low);
                 let hydro = HydroPlatinum::new(mock_dev, temp_labels.clone(), fan_labels.clone())?;
-                Ok(Arc::new(Mutex::new(hydro)))
+                Ok(Box::new(hydro))
             }),
             Self::MockCommander {
                 name,
@@ -218,7 +218,7 @@ impl TomlDeviceConfig {
                 let mock_dev = MockCommanderDevice::new(temp, change_high, change_low);
                 let commander =
                     CommanderPro::new(mock_dev, temp_labels.clone(), fan_labels.clone())?;
-                Ok(Arc::new(Mutex::new(commander)))
+                Ok(Box::new(commander))
             }),
             Self::MockCommanderCore {
                 name,
@@ -239,7 +239,7 @@ impl TomlDeviceConfig {
                         temp_labels.clone(),
                         fan_labels.clone(),
                     )?;
-                    Ok(Arc::new(Mutex::new(commander)))
+                    Ok(Box::new(commander))
                 })
             }
         }
@@ -271,7 +271,7 @@ pub struct CliOverrides {
     pub mock_mode: bool,
 }
 
-type DeviceFactory = Arc<dyn Fn() -> BuccaneerResult<Arc<Mutex<dyn CoolingDevice>>> + Send + Sync>;
+type DeviceFactory = Arc<dyn Fn() -> BuccaneerResult<Box<dyn CoolingDevice>> + Send + Sync>;
 
 /// Specification for initializing a physical or mock cooling device.
 #[derive(Clone)]
@@ -291,7 +291,7 @@ impl fmt::Debug for DeviceSpec {
 impl DeviceSpec {
     fn new<F>(name: String, factory: F) -> Self
     where
-        F: Fn() -> BuccaneerResult<Arc<Mutex<dyn CoolingDevice>>> + Send + Sync + 'static,
+        F: Fn() -> BuccaneerResult<Box<dyn CoolingDevice>> + Send + Sync + 'static,
     {
         Self {
             name,
@@ -300,7 +300,7 @@ impl DeviceSpec {
     }
 
     /// Instantiates the concrete hardware adapter.
-    pub fn open_device(&self) -> BuccaneerResult<Arc<Mutex<dyn CoolingDevice>>> {
+    pub fn open_device(&self) -> BuccaneerResult<Box<dyn CoolingDevice>> {
         (self.device_factory)()
     }
 }
@@ -521,7 +521,7 @@ fn validate_channel_address(
     kind: &str,
     declared_devices: &HashSet<String>,
 ) -> BuccaneerResult<()> {
-    let Some((dev, label)) = addr.split_once('/') else {
+    let Some((dev, label)) = split_qualified_name(addr) else {
         return Err(BuccaneerError::Config(format!(
             "Invalid {} address '{}' in loop '{}': expected 'Device/Label'",
             kind, addr, loop_name
@@ -616,7 +616,7 @@ fn synthesize_default_mock(target_val: f32) -> BuccaneerResult<(DeviceSpec, Loop
     let dev_spec = DeviceSpec::new(dev_name.clone(), move || {
         let mock_dev = MockHydroDevice::new(4000, 50, 30);
         let hydro = HydroPlatinum::new(mock_dev, HashMap::new(), HashMap::new())?;
-        Ok(Arc::new(Mutex::new(hydro)))
+        Ok(Box::new(hydro))
     });
 
     let loop_name = "Default Mock Loop".to_string();

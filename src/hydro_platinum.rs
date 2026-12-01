@@ -1,10 +1,9 @@
+use crate::cooler::{Cooler, CoolingDevice, DeviceSnapshot, FanDuty, REPORT_LENGTH};
+use crate::error::{BuccaneerError, BuccaneerResult};
 use log::debug;
 use std::collections::HashMap;
 use std::iter::Cycle;
 use std::ops::RangeInclusive;
-
-use crate::cooler::{Cooler, CoolingDevice, DeviceSnapshot, FanDuty, REPORT_LENGTH};
-use crate::error::{BuccaneerError, BuccaneerResult};
 
 const WRITE_PREFIX: u8 = 0x3f;
 const CMD_GET_STATUS: u8 = 0xff;
@@ -31,7 +30,7 @@ enum FanMode {
 }
 
 /// Represents a Corsair Hydro Platinum AIO cooler device.
-pub struct HydroPlatinum<C: Cooler> {
+pub(crate) struct HydroPlatinum<C: Cooler> {
     cooler: C,
     sequence: Cycle<RangeInclusive<u8>>,
     temperature: u16,
@@ -41,18 +40,15 @@ pub struct HydroPlatinum<C: Cooler> {
     fan_labels: HashMap<String, String>,
 }
 
-/// Calculates the CRC8 checksum for a given slice of bytes using a specific polynomial.
+/// Calculates the CRC8 checksum for a slice of bytes using polynomial `0x07`.
 fn calculate_crc8(data: &[u8]) -> u8 {
     const POLYNOMIAL: u8 = 0x07;
-    let mut crc: u8 = 0x00; // Initial value
+    let mut crc: u8 = 0x00;
 
     for &byte in data {
-        crc ^= byte; // XOR current CRC with the data byte
-
+        crc ^= byte;
         for _ in 0..8 {
-            // Process each bit of the byte
             if (crc & 0x80) != 0 {
-                // If MSB is 1
                 crc = (crc << 1) ^ POLYNOMIAL;
             } else {
                 crc <<= 1;
@@ -62,34 +58,43 @@ fn calculate_crc8(data: &[u8]) -> u8 {
     crc
 }
 
-impl<C: Cooler + 'static> HydroPlatinum<C> {
-    /// Sends a command to the Hydro Platinum device and reads its response.
+impl<C: Cooler> HydroPlatinum<C> {
+    /// Sends a command to the Hydro Platinum device and verifies the response CRC8.
     fn send_command(&mut self, command: u8, data: Option<&[u8]>) -> BuccaneerResult<Vec<u8>> {
+        const START_AT: usize = 4;
         let mut buf = [0u8; REPORT_LENGTH + 1];
-        buf[0] = 0x00; // Report ID (or 0)
+        buf[0] = 0x00; // Report ID
         buf[1] = WRITE_PREFIX;
-        buf[2] = self.sequence.next().unwrap() << 3;
+        buf[2] = self.sequence.next().expect("cycle iterator is infinite") << 3;
         buf[3] = command;
-        let start_at = 4;
 
-        if let Some(data) = data {
-            buf[start_at..start_at + data.len()].copy_from_slice(data);
+        if let Some(payload) = data {
+            let max_payload = buf.len() - START_AT - 1;
+            if payload.len() > max_payload {
+                return Err(BuccaneerError::Protocol(format!(
+                    "Hydro Platinum payload too large: {} bytes",
+                    payload.len()
+                )));
+            }
+            buf[START_AT..START_AT + payload.len()].copy_from_slice(payload);
         }
 
-        buf[buf.len() - 1] = calculate_crc8(&buf[2..buf.len() - 1]);
+        let last = buf.len() - 1;
+        buf[last] = calculate_crc8(&buf[2..last]);
 
         self.cooler.clear_enqueued_reports()?;
         self.cooler.write(&buf[..])?;
 
         let mut output = vec![0u8; REPORT_LENGTH];
-        if 0 == self.cooler.read(&mut output[..])? {
+        if self.cooler.read(&mut output[..])? == 0 {
             debug!("Short read!");
-            return Ok(vec![]);
+            return Ok(Vec::new());
         }
         let crc = calculate_crc8(&output[1..output.len() - 1]);
-        if crc != output[output.len() - 1] {
+        let expected = output[output.len() - 1];
+        if crc != expected {
             return Err(BuccaneerError::CrcMismatch {
-                expected: output[output.len() - 1],
+                expected,
                 actual: crc,
             });
         }
@@ -97,14 +102,14 @@ impl<C: Cooler + 'static> HydroPlatinum<C> {
     }
 
     /// Creates a new `HydroPlatinum` instance.
-    pub fn new(
+    pub(crate) fn new(
         cooler: C,
         temp_labels: HashMap<String, String>,
         fan_labels: HashMap<String, String>,
     ) -> BuccaneerResult<Self> {
         cooler.set_blocking_mode(false)?;
 
-        Ok(HydroPlatinum {
+        Ok(Self {
             cooler,
             sequence: (1..=31).cycle(),
             temperature: 0,
@@ -115,100 +120,101 @@ impl<C: Cooler + 'static> HydroPlatinum<C> {
         })
     }
 
-    /// Retrieves the current fan duty cycles for all fans on the Hydro Platinum.
-    #[allow(dead_code)]
-    pub fn get_fan_duty(&self) -> BuccaneerResult<Vec<u8>> {
-        Ok(self.fan_duty.as_slice().to_vec())
-    }
-
-    /// Retrieves the current fan speeds (RPM) for all fans on the Hydro Platinum.
-    #[allow(dead_code)]
-    pub fn get_fan_speed(&self) -> BuccaneerResult<Vec<u16>> {
-        Ok(self.fan_speed.as_slice().to_vec())
-    }
-}
-
-impl<C: Cooler + 'static> HydroPlatinum<C> {
-    /// Retrieves the current liquid temperature from the Hydro Platinum cooler.
-    /// Also updates internal fan duty and speed states.
-    pub fn get_temperature(&mut self) -> BuccaneerResult<f32> {
+    /// Retrieves the current liquid temperature and refreshes cached fan duties and RPMs.
+    pub(crate) fn get_temperature(&mut self) -> BuccaneerResult<f32> {
         let out = self.send_command(CMD_GET_STATUS, None)?;
         if out.is_empty() {
             return Err(BuccaneerError::Protocol(
                 "Empty status response".to_string(),
             ));
         }
-        self.temperature = out[8] as u16 * 100 + out[7] as u16 * 100 / 255;
+        self.temperature = u16::from(out[8]) * 100 + u16::from(out[7]) * 100 / 255;
 
-        FAN_STATUS_OFFSETS
-            .into_iter()
-            .enumerate()
-            .for_each(|(idx, offset)| {
-                self.fan_duty[idx] = (out[offset] as u16 * 100 / 255) as u8;
-                self.fan_speed[idx] = u16::from_le_bytes([out[offset + 1], out[offset + 2]])
-            });
+        for (idx, offset) in FAN_STATUS_OFFSETS.into_iter().enumerate() {
+            self.fan_duty[idx] = (u16::from(out[offset]) * 100 / 255) as u8;
+            self.fan_speed[idx] = u16::from_le_bytes([out[offset + 1], out[offset + 2]]);
+        }
 
-        Ok(self.temperature as f32 / 100.0)
+        Ok(f32::from(self.temperature) / 100.0)
     }
 
-    /// Sets the fan duty cycle (speed) for all controllable fans on the Hydro Platinum.
-    pub fn set_fan_duty(&mut self, duty: u8) -> BuccaneerResult<()> {
+    /// Sets independent fan duty cycles for `[fan1, fan2]` in a single cooling report.
+    pub(crate) fn set_fan_duties(&mut self, duties: [u8; 2]) -> BuccaneerResult<()> {
         const SET_COOLING_DATA_LENGTH: usize = REPORT_LENGTH - 4;
         const SET_COOLING_DATA_PREFIX: [u8; 8] = [0x0, 0xff, 0x5, 0xff, 0xff, 0xff, 0xff, 0xff];
-
         const PUMP_MODE_OFFSET: usize = 0x14;
         const PROFILE_LENGTH_OFFSET: usize = 0x1a;
         const PROFILE_LENGTH: u8 = 7;
 
         let mut data = [0u8; SET_COOLING_DATA_LENGTH];
-        data[0..SET_COOLING_DATA_PREFIX.len()].copy_from_slice(&SET_COOLING_DATA_PREFIX);
+        data[..SET_COOLING_DATA_PREFIX.len()].copy_from_slice(&SET_COOLING_DATA_PREFIX);
         data[PROFILE_LENGTH_OFFSET] = PROFILE_LENGTH;
 
-        let ratio = (duty as u16 * 255 / 100) as u8;
-        debug!("set_fan_duty: {duty}% ({})", ratio);
-        for (offset, mode) in FAN_DUTY_OFFSETS.into_iter().zip(FAN_MODE_OFFSETS) {
+        for (idx, (offset, mode)) in FAN_DUTY_OFFSETS
+            .into_iter()
+            .zip(FAN_MODE_OFFSETS)
+            .enumerate()
+        {
+            let clamped = duties[idx].min(100);
+            let ratio = (u16::from(clamped) * 255 / 100) as u8;
+            debug!("set_fan_duty[{}]: {}% ({})", idx, clamped, ratio);
             data[offset] = ratio;
             data[mode] = FanMode::FixedDuty as u8;
+            self.fan_duty[idx] = clamped;
         }
         data[PUMP_MODE_OFFSET] = PumpMode::Balanced as u8;
 
         self.send_command(CMD_SET_COOLING, Some(&data))?;
-
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fan_duty(&mut self, duty: u8) -> BuccaneerResult<()> {
+        self.set_fan_duties([duty, duty])
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get_fan_duty(&self) -> Vec<u8> {
+        self.fan_duty.to_vec()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get_fan_speed(&self) -> Vec<u16> {
+        self.fan_speed.to_vec()
+    }
+
+    fn fan_label<'a>(&'a self, key: &str, default: &'a str) -> &'a str {
+        self.fan_labels
+            .get(key)
+            .map(String::as_str)
+            .unwrap_or(default)
     }
 }
 
-impl<C: Cooler + 'static> CoolingDevice for HydroPlatinum<C> {
+impl<C: Cooler> CoolingDevice for HydroPlatinum<C> {
     fn read_snapshot(&mut self) -> BuccaneerResult<DeviceSnapshot> {
         let temp_val = self.get_temperature()?;
-        let mut temperatures = HashMap::new();
         let temp_label = self
             .temp_labels
             .get("temp")
             .cloned()
             .unwrap_or_else(|| "Liquid".to_string());
-        temperatures.insert(temp_label, temp_val);
+        let temperatures = HashMap::from([(temp_label, temp_val)]);
 
-        let mut fan_rpms = HashMap::new();
-        let fan1_label = self
-            .fan_labels
-            .get("fan1")
-            .cloned()
-            .unwrap_or_else(|| "Top Fan".to_string());
-        let fan2_label = self
-            .fan_labels
-            .get("fan2")
-            .cloned()
-            .unwrap_or_else(|| "Bottom Fan".to_string());
-        let pump_label = self
-            .fan_labels
-            .get("pump")
-            .cloned()
-            .unwrap_or_else(|| "Pump".to_string());
-
-        fan_rpms.insert(fan1_label, self.fan_speed[0]);
-        fan_rpms.insert(fan2_label, self.fan_speed[1]);
-        fan_rpms.insert(pump_label, self.fan_speed[2]);
+        let fan_rpms = HashMap::from([
+            (
+                self.fan_label("fan1", "Top Fan").to_string(),
+                self.fan_speed[0],
+            ),
+            (
+                self.fan_label("fan2", "Bottom Fan").to_string(),
+                self.fan_speed[1],
+            ),
+            (
+                self.fan_label("pump", "Pump").to_string(),
+                self.fan_speed[2],
+            ),
+        ]);
 
         Ok(DeviceSnapshot {
             temperatures,
@@ -217,13 +223,28 @@ impl<C: Cooler + 'static> CoolingDevice for HydroPlatinum<C> {
     }
 
     fn apply_duties(&mut self, duties: &HashMap<String, FanDuty>) -> BuccaneerResult<()> {
-        let max_duty = duties.values().map(|d| d.value()).max().unwrap_or(30);
-        self.set_fan_duty(max_duty)?;
-        Ok(())
+        let fan1 = duties
+            .get(self.fan_label("fan1", "Top Fan"))
+            .or_else(|| duties.get("fan1"))
+            .map(FanDuty::value);
+        let fan2 = duties
+            .get(self.fan_label("fan2", "Bottom Fan"))
+            .or_else(|| duties.get("fan2"))
+            .map(FanDuty::value);
+
+        if fan1.is_none() && fan2.is_none() {
+            return Ok(());
+        }
+
+        let target = [
+            fan1.unwrap_or(self.fan_duty[0]),
+            fan2.unwrap_or(self.fan_duty[1]),
+        ];
+        self.set_fan_duties(target)
     }
 }
 
-pub struct MockHydroDevice {
+pub(crate) struct MockHydroDevice {
     response: Vec<u8>,
     temp: u16,
     fans: [u8; 3],
@@ -232,9 +253,9 @@ pub struct MockHydroDevice {
 }
 
 impl MockHydroDevice {
-    pub fn new(temp: u16, change_high: u8, change_low: u8) -> Self {
+    pub(crate) fn new(temp: u16, change_high: u8, change_low: u8) -> Self {
         Self {
-            response: vec![],
+            response: Vec::new(),
             temp,
             fans: [0u8; 3],
             change_high,
@@ -249,10 +270,12 @@ impl Cooler for MockHydroDevice {
     }
 
     fn read(&mut self, buf: &mut [u8]) -> BuccaneerResult<usize> {
-        buf[0..self.response.len()].copy_from_slice(&self.response);
-        let crc = calculate_crc8(&buf[1..buf.len() - 1]);
-        buf[buf.len() - 1] = crc;
-        let len = self.response.len();
+        let len = self.response.len().min(buf.len());
+        buf[..len].copy_from_slice(&self.response[..len]);
+        if len >= 2 {
+            let crc = calculate_crc8(&buf[1..len - 1]);
+            buf[len - 1] = crc;
+        }
         self.response.clear();
         Ok(len)
     }
@@ -266,34 +289,32 @@ impl Cooler for MockHydroDevice {
                 out[8] = (self.temp / 100) as u8;
                 out[7] = ((self.temp % 100) * 255 / 100) as u8;
 
-                FAN_STATUS_OFFSETS
-                    .into_iter()
-                    .enumerate()
-                    .for_each(|(idx, offset)| {
-                        let fan_speed = MAX_FAN_SPEED / 100 * (self.fans[idx] as u16);
-                        out[offset] = (self.fans[idx] as u16 * 255 / 100) as u8;
-                        out[offset + 1] = (fan_speed & 255) as u8;
-                        out[offset + 2] = (fan_speed >> 8) as u8;
-                    });
+                for (idx, offset) in FAN_STATUS_OFFSETS.into_iter().enumerate() {
+                    let fan_speed = MAX_FAN_SPEED / 100 * u16::from(self.fans[idx]);
+                    out[offset] = (u16::from(self.fans[idx]) * 255 / 100) as u8;
+                    out[offset + 1..offset + 3].copy_from_slice(&fan_speed.to_le_bytes());
+                }
                 out
             }
             CMD_SET_COOLING => {
                 for (idx, offset) in FAN_DUTY_OFFSETS.into_iter().enumerate() {
-                    self.fans[idx] = (data[offset + 4] as u16 * 100 / 255) as u8;
+                    self.fans[idx] = (u16::from(data[offset + 4]) * 100 / 255) as u8;
                 }
-                let duty: u8 = (self.fans[0] + self.fans[1]) / 2;
+                let duty = (u16::from(self.fans[0]) + u16::from(self.fans[1])) / 2;
+                let duty = duty as u8;
                 if duty > self.change_high {
-                    self.temp -= 100 + ((duty - self.change_high) / 10) as u16;
+                    let drop = 100 + u16::from((duty - self.change_high) / 10);
+                    self.temp = self.temp.saturating_sub(drop);
                 }
                 if duty < self.change_low {
-                    self.temp += 100;
+                    self.temp = self.temp.saturating_add(100);
                 }
-                vec![]
+                Vec::new()
             }
-            _ => {
+            other => {
                 return Err(BuccaneerError::Protocol(format!(
                     "unknown command: {:?}",
-                    data[3]
+                    other
                 )));
             }
         };
@@ -303,37 +324,43 @@ impl Cooler for MockHydroDevice {
 
 #[cfg(test)]
 mod tests {
-    use crate::hydro_platinum::*;
+    use super::*;
 
     #[test]
     fn test_get_temp() {
         let mut mock_device = MockHydroDevice::new(3050, 60, 40);
         mock_device.fans = [10, 20, 30];
-        let mut hydro = HydroPlatinum::new(
-            mock_device,
-            std::collections::HashMap::new(),
-            std::collections::HashMap::new(),
-        )
-        .unwrap();
+        let mut hydro = HydroPlatinum::new(mock_device, HashMap::new(), HashMap::new()).unwrap();
 
         assert_eq!(hydro.get_temperature().unwrap(), 30.49);
-        assert_eq!(hydro.get_fan_speed().unwrap(), vec![200, 400, 600]);
-        assert_eq!(hydro.get_fan_duty().unwrap(), vec![9, 20, 29]);
+        assert_eq!(hydro.get_fan_speed(), vec![200, 400, 600]);
+        assert_eq!(hydro.get_fan_duty(), vec![9, 20, 29]);
     }
 
     #[test]
     fn test_set_temp() {
         let mut mock_device = MockHydroDevice::new(3050, 60, 40);
         mock_device.fans = [10, 20, 30];
-        let mut hydro = HydroPlatinum::new(
-            mock_device,
-            std::collections::HashMap::new(),
-            std::collections::HashMap::new(),
-        )
-        .unwrap();
-        _ = hydro.set_fan_duty(50);
-        _ = hydro.get_temperature();
+        let mut hydro = HydroPlatinum::new(mock_device, HashMap::new(), HashMap::new()).unwrap();
+        hydro.set_fan_duty(50).unwrap();
+        hydro.get_temperature().unwrap();
 
-        assert_eq!(hydro.get_fan_duty().unwrap(), vec![48, 48, 29]);
+        assert_eq!(hydro.get_fan_duty(), vec![48, 48, 29]);
+    }
+
+    #[test]
+    fn test_apply_independent_fan_duties() {
+        let mock_device = MockHydroDevice::new(50, 60, 40);
+        let mut hydro = HydroPlatinum::new(mock_device, HashMap::new(), HashMap::new()).unwrap();
+        let duties = HashMap::from([
+            ("Top Fan".to_string(), FanDuty::new(40).unwrap()),
+            ("Bottom Fan".to_string(), FanDuty::new(90).unwrap()),
+        ]);
+        hydro.apply_duties(&duties).unwrap();
+        // Temp starts at 50 (0.50 C); average duty > 60 triggers cooling without underflow.
+        assert_eq!(hydro.get_temperature().unwrap(), 0.0);
+        let fan_duties = hydro.get_fan_duty();
+        assert_ne!(fan_duties[0], fan_duties[1]);
+        assert!(fan_duties[1] > fan_duties[0]);
     }
 }
