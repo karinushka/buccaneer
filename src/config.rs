@@ -701,34 +701,7 @@ fn read_reload_event(path: &Path, overrides: &CliOverrides) -> Option<ConfigRelo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::SystemTime;
-
-    static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    struct TempDirGuard(PathBuf);
-    impl Drop for TempDirGuard {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn create_temp_dir() -> (TempDirGuard, PathBuf) {
-        let nanos = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir_path = std::env::temp_dir().join(format!(
-            "buccaneer_test_{}_{}_{}",
-            std::process::id(),
-            nanos,
-            seq
-        ));
-        fs::create_dir_all(&dir_path).unwrap();
-        (TempDirGuard(dir_path.clone()), dir_path)
-    }
+    use crate::test_util::create_temp_dir;
 
     #[test]
     fn test_checked_in_config_parses_with_loops() {
@@ -739,7 +712,7 @@ mod tests {
 
     #[test]
     fn test_override_merging() {
-        let (_guard, dir_path) = create_temp_dir();
+        let (_guard, dir_path) = create_temp_dir("config");
         let config_path = dir_path.join("test_override.toml");
         let toml_content = r#"
             target = 35.0
@@ -773,7 +746,7 @@ mod tests {
 
     #[test]
     fn test_custom_pid_parameters_parsing() {
-        let (_guard, dir_path) = create_temp_dir();
+        let (_guard, dir_path) = create_temp_dir("config");
         let config_path = dir_path.join("test_custom_pid.toml");
         let toml_content = r#"
             target = 40.0
@@ -823,7 +796,7 @@ mod tests {
 
     #[test]
     fn test_mock_fallback_synthesis_drops_physical_loops() {
-        let (_guard, dir_path) = create_temp_dir();
+        let (_guard, dir_path) = create_temp_dir("config");
         let config_path = dir_path.join("test_mock_fallback.toml");
         let toml_content = r#"
             target = 40.0
@@ -950,7 +923,7 @@ mod tests {
 
     #[test]
     fn test_live_reload_debouncing_and_event_emission() {
-        let (_guard, dir_path) = create_temp_dir();
+        let (_guard, dir_path) = create_temp_dir("config");
         let config_path = dir_path.join("test_watch.toml");
         let toml_content = r#"
             target = 40.0
@@ -1002,7 +975,7 @@ mod tests {
 
     #[test]
     fn test_error_absorption() {
-        let (_guard, dir_path) = create_temp_dir();
+        let (_guard, dir_path) = create_temp_dir("config");
         let config_path = dir_path.join("test_error.toml");
         let toml_content = r#"
             target = 40.0

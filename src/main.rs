@@ -117,3 +117,38 @@ fn main() -> BuccaneerResult<()> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+pub(crate) mod test_util {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::SystemTime;
+
+    static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) struct TempDirGuard(PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    pub(crate) fn create_temp_dir(prefix: &str) -> (TempDirGuard, PathBuf) {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .expect("system clock after UNIX_EPOCH")
+            .as_nanos();
+        let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir_path = std::env::temp_dir().join(format!(
+            "buccaneer_{}_test_{}_{}_{}",
+            prefix,
+            std::process::id(),
+            nanos,
+            seq
+        ));
+        fs::create_dir_all(&dir_path).expect("failed to create temp test directory");
+        (TempDirGuard(dir_path.clone()), dir_path)
+    }
+}

@@ -308,24 +308,18 @@ mod tests {
     use super::*;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
-    use std::collections::HashMap;
 
     #[test]
     fn test_tui_rendering_on_test_backend() {
         let backend = TestBackend::new(80, 24);
         let mut terminal = Terminal::new(backend).unwrap();
 
-        let mut temps = HashMap::new();
-        temps.insert("Liquid".to_string(), 38.5);
-
         let state = RegulatorState {
             name: "Front Hydro".to_string(),
-            device_name: "Hydro Platinum".to_string(),
             target: 40.0,
             temp_history: vec![(0.0, 38.5), (1.0, 39.0)],
             fan_history: vec![45, 50],
             status_text: "OK".to_string(),
-            all_temperatures: temps,
         };
 
         terminal

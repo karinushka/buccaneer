@@ -184,21 +184,13 @@ impl ThermalDaemon {
                                       global_snap: &crate::cooler::DeviceSnapshot,
                                       engine_status: String|
          -> RegulatorState {
-            let mut all_temps = HashMap::new();
-            for sensor in &r.sensors {
-                if let Some(&temp) = global_snap.temperatures.get(sensor) {
-                    all_temps.insert(sensor.clone(), temp);
-                }
-            }
             let status_text = format_loop_status(r, global_snap, &engine_status);
             RegulatorState {
                 name: r.name.clone(),
-                device_name: "Grid".to_string(),
                 target: r.engine.target_temp(),
                 temp_history: r.temp_history.clone(),
                 fan_history: r.fan_history.clone(),
                 status_text,
-                all_temperatures: all_temps,
             }
         };
 

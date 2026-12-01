@@ -113,18 +113,15 @@ mod tests {
     use super::*;
     use crate::cooler::DeviceSnapshot;
     use crate::ipc::RegulatorState;
-    use std::collections::HashMap;
 
     #[test]
     fn test_format_prometheus_metrics() {
         let reg = RegulatorState {
             name: "Front Hydro".to_string(),
-            device_name: "Grid".to_string(),
             target: 40.0,
             temp_history: vec![(0.0, 38.5)],
             fan_history: vec![45],
             status_text: "OK".to_string(),
-            all_temperatures: HashMap::new(),
         };
 
         let mut global_snap = DeviceSnapshot::default();
