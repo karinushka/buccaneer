@@ -1,8 +1,12 @@
+use crate::cooler::split_qualified_name;
+use crate::error::{BuccaneerError, BuccaneerResult};
 use crate::ipc::AppState;
 use log::{info, warn};
+use std::borrow::Cow;
+use std::fmt::Write;
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
-use tiny_http::Server;
+use tiny_http::{Header, Response, Server};
 
 pub struct MetricsServer {
     _handle: JoinHandle<()>,
@@ -10,38 +14,32 @@ pub struct MetricsServer {
 
 impl MetricsServer {
     /// Spawns the HTTP metrics server on the specified port.
-    pub fn start(
-        port: u16,
-        shared_state: Arc<RwLock<Option<AppState>>>,
-    ) -> crate::error::BuccaneerResult<Self> {
-        let addr = format!("0.0.0.0:{}", port);
+    pub fn start(port: u16, shared_state: Arc<RwLock<Option<AppState>>>) -> BuccaneerResult<Self> {
+        let addr = format!("0.0.0.0:{port}");
         let server = Server::http(&addr).map_err(|e| {
-            crate::error::BuccaneerError::Config(format!(
-                "Failed to start metrics server on {}: {}",
-                addr, e
-            ))
+            BuccaneerError::Ipc(format!("Failed to start metrics server on {addr}: {e}"))
         })?;
+        let content_type = Header::from_bytes(
+            &b"Content-Type"[..],
+            &b"text/plain; version=0.0.4; charset=utf-8"[..],
+        )
+        .map_err(|()| BuccaneerError::Ipc("Invalid Prometheus Content-Type header".to_string()))?;
 
         info!("Prometheus metrics server listening on http://{}", addr);
 
         let handle = thread::spawn(move || {
             for request in server.incoming_requests() {
-                let state_lock = shared_state.read().unwrap();
-                let body = if let Some(ref state) = *state_lock {
-                    format_prometheus_metrics(state)
-                } else {
-                    String::new()
+                let body = {
+                    let state_lock = shared_state.read().unwrap_or_else(|e| e.into_inner());
+                    state_lock
+                        .as_ref()
+                        .map(format_prometheus_metrics)
+                        .unwrap_or_default()
                 };
 
-                let response = tiny_http::Response::from_string(body)
+                let response = Response::from_string(body)
                     .with_status_code(200)
-                    .with_header(
-                        tiny_http::Header::from_bytes(
-                            &b"Content-Type"[..],
-                            &b"text/plain; version=0.0.4; charset=utf-8"[..],
-                        )
-                        .unwrap(),
-                    );
+                    .with_header(content_type.clone());
 
                 if let Err(e) = request.respond(response) {
                     warn!("Failed to respond to metrics request: {}", e);
@@ -53,7 +51,7 @@ impl MetricsServer {
     }
 }
 
-/// Formats the global snapshot and regulator states into standard Prometheus text exposition format.
+/// Formats the global snapshot and regulator states into Prometheus text exposition format.
 pub fn format_prometheus_metrics(state: &AppState) -> String {
     let mut out = String::new();
 
@@ -62,14 +60,17 @@ pub fn format_prometheus_metrics(state: &AppState) -> String {
     out.push_str("# TYPE buccaneer_temperature_celsius gauge\n");
 
     let mut temps: Vec<_> = state.global_snapshot.temperatures.iter().collect();
-    temps.sort_by_key(|(k, _)| (*k).clone());
+    temps.sort_by_key(|(k, _)| k.as_str());
 
     for (k, &temp) in temps {
-        if let Some((device, sensor)) = split_fully_qualified(k) {
-            out.push_str(&format!(
-                "buccaneer_temperature_celsius{{device=\"{}\",sensor=\"{}\"}} {:.2}\n",
-                device, sensor, temp
-            ));
+        if let Some((device, sensor)) = split_qualified_name(k) {
+            let _ = writeln!(
+                out,
+                "buccaneer_temperature_celsius{{device=\"{}\",sensor=\"{}\"}} {:.2}",
+                escape_prom_label(device),
+                escape_prom_label(sensor),
+                temp
+            );
         }
     }
 
@@ -78,34 +79,52 @@ pub fn format_prometheus_metrics(state: &AppState) -> String {
     out.push_str("# TYPE buccaneer_fan_speed_rpm gauge\n");
 
     let mut fans: Vec<_> = state.global_snapshot.fan_rpms.iter().collect();
-    fans.sort_by_key(|(k, _)| (*k).clone());
+    fans.sort_by_key(|(k, _)| k.as_str());
 
     for (k, &rpm) in fans {
-        if let Some((device, fan)) = split_fully_qualified(k) {
-            out.push_str(&format!(
-                "buccaneer_fan_speed_rpm{{device=\"{}\",fan=\"{}\"}} {}\n",
-                device, fan, rpm
-            ));
+        if let Some((device, fan)) = split_qualified_name(k) {
+            let _ = writeln!(
+                out,
+                "buccaneer_fan_speed_rpm{{device=\"{}\",fan=\"{}\"}} {}",
+                escape_prom_label(device),
+                escape_prom_label(fan),
+                rpm
+            );
         }
     }
 
-    // 3. Fan Duties (Percent)
+    // 3. Fan Duties (Percent) — preserves the `device` label for dashboard compatibility.
     out.push_str("\n# HELP buccaneer_fan_duty_percent Current fan duty cycle in percent\n");
     out.push_str("# TYPE buccaneer_fan_duty_percent gauge\n");
     for reg in &state.regulators {
         if let Some(last_duty) = reg.fan_history.last() {
-            out.push_str(&format!(
-                "buccaneer_fan_duty_percent{{device=\"{}\"}} {}\n",
-                reg.name, last_duty
-            ));
+            let _ = writeln!(
+                out,
+                "buccaneer_fan_duty_percent{{device=\"{}\"}} {}",
+                escape_prom_label(&reg.name),
+                last_duty
+            );
         }
     }
 
     out
 }
 
-fn split_fully_qualified(s: &str) -> Option<(&str, &str)> {
-    s.split_once('/')
+/// Escapes Prometheus exposition format label values (`\`, `"`, and `\n`).
+fn escape_prom_label(value: &str) -> Cow<'_, str> {
+    if !value.contains(['\\', '"', '\n']) {
+        return Cow::Borrowed(value);
+    }
+    let mut escaped = String::with_capacity(value.len() + 4);
+    for ch in value.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\n' => escaped.push_str("\\n"),
+            other => escaped.push(other),
+        }
+    }
+    Cow::Owned(escaped)
 }
 
 #[cfg(test)]
@@ -153,5 +172,24 @@ mod tests {
                 .contains("buccaneer_fan_speed_rpm{device=\"Hydro Platinum\",fan=\"Fan 1\"} 1200")
         );
         assert!(output.contains("buccaneer_fan_duty_percent{device=\"Front Hydro\"} 45"));
+    }
+
+    #[test]
+    fn test_escapes_prometheus_label_values() {
+        let reg = RegulatorState {
+            name: "Loop \"A\"\n\\1".to_string(),
+            target: 40.0,
+            temp_history: vec![],
+            fan_history: vec![60],
+            status_text: String::new(),
+        };
+        let state = AppState {
+            regulators: vec![reg],
+            global_snapshot: DeviceSnapshot::default(),
+        };
+        let output = format_prometheus_metrics(&state);
+        assert!(
+            output.contains("buccaneer_fan_duty_percent{device=\"Loop \\\"A\\\"\\n\\\\1\"} 60")
+        );
     }
 }

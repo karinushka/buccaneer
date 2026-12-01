@@ -1,68 +1,78 @@
 use crate::config::{ConfigReloadEvent, InitialConfig, LoopSpec};
-use crate::cooler::CoolingDevice;
+use crate::cooler::{CoolingDevice, DeviceSnapshot, FanDuty, split_qualified_name};
 use crate::error::{BuccaneerError, BuccaneerResult};
 use crate::ipc::{
-    AppState, ClientMessage, RegulatorState, ServerMessage, bind_socket, receive_message,
-    send_message,
+    AppState, ClientMessage, RegulatorState, bind_socket, receive_message, serialize_message,
+    write_frame,
 };
+use crate::regulator::{RegulationStep, ThermalRegulator};
 use crate::telemetry::MetricsServer;
 use log::{debug, error, info, warn};
-use std::collections::HashMap;
+use serde::Serialize;
+use std::collections::{BTreeSet, HashMap};
 use std::io::BufReader;
 use std::os::unix::net::UnixStream;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Manages a single decoupled thermal regulation loop on the backend.
-pub struct Regulator {
-    pub name: String,
-    pub engine: crate::regulator::ThermalRegulator,
-    pub temp_history: Vec<(f64, f64)>,
-    pub fan_history: Vec<u64>,
-    pub fan_targets: Vec<String>, // e.g. ["Front Commander/Radiator Fan"]
-    pub sensors: Vec<String>,     // Configured sensor addresses
+const MAX_HISTORY_SAMPLES: usize = 90;
+const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// Borrowed mirror of `ServerMessage::StateSnapshot` so broadcasts serialize without cloning `AppState`.
+#[derive(Serialize)]
+enum ServerMessageRef<'a> {
+    StateSnapshot(&'a AppState),
 }
 
-impl Regulator {
-    /// Creates a new `Regulator` loop from a validated `LoopSpec`.
-    pub fn from_spec(spec: &LoopSpec) -> Self {
-        let engine = crate::regulator::ThermalRegulator::new(spec.engine_config.clone())
-            .expect("Valid config from ConfigManager");
-        Self {
+enum DaemonEvent {
+    Reload(ConfigReloadEvent),
+    ClientCommand { client_id: u64, msg: ClientMessage },
+}
+
+/// Manages a single decoupled thermal regulation loop on the backend.
+pub struct CoolingLoop {
+    pub name: String,
+    pub engine: ThermalRegulator,
+    pub temp_history: Vec<(f64, f64)>,
+    pub fan_history: Vec<u64>,
+    pub fan_targets: Vec<String>,
+    pub sensors: Vec<String>,
+}
+
+impl CoolingLoop {
+    /// Creates a new `CoolingLoop` from a validated `LoopSpec`.
+    pub fn from_spec(spec: &LoopSpec) -> BuccaneerResult<Self> {
+        let engine = ThermalRegulator::new(spec.engine_config.clone())?;
+        Ok(Self {
             name: spec.name.clone(),
             engine,
-            temp_history: vec![],
-            fan_history: vec![],
+            temp_history: Vec::with_capacity(MAX_HISTORY_SAMPLES),
+            fan_history: Vec::with_capacity(MAX_HISTORY_SAMPLES),
             fan_targets: spec.fans.clone(),
             sensors: spec.sensors.clone(),
-        }
+        })
     }
 
-    /// Evaluates the regulator loop using the global snapshot, updates historical buffers,
-    /// and returns the regulation step.
-    pub fn tick(
-        &mut self,
-        global_snapshot: &crate::cooler::DeviceSnapshot,
-        elapsed: Duration,
-    ) -> crate::regulator::RegulationStep {
-        const MAX_SAMPLES: usize = 90;
-
-        let last_time = self.temp_history.last().unwrap_or(&(0.0, 0.0)).0;
+    /// Evaluates the loop using the global snapshot, updates historical buffers, and returns the step.
+    pub fn tick(&mut self, global_snapshot: &DeviceSnapshot, elapsed: Duration) -> RegulationStep {
+        let last_time = self.temp_history.last().map_or(0.0, |&(t, _)| t);
 
         let step = self.engine.step(global_snapshot, elapsed);
         let fan_duty = step.duty.value();
 
-        if self.temp_history.len() >= MAX_SAMPLES {
+        if self.temp_history.len() >= MAX_HISTORY_SAMPLES {
             self.temp_history.remove(0);
             self.fan_history.remove(0);
         }
 
         let temp_val = step.effective_temp.unwrap_or(0.0);
-        self.temp_history
-            .push((last_time + 1000.0 * elapsed.as_secs_f64(), temp_val as f64));
-        self.fan_history.push(fan_duty as u64);
+        self.temp_history.push((
+            last_time + 1000.0 * elapsed.as_secs_f64(),
+            f64::from(temp_val),
+        ));
+        self.fan_history.push(u64::from(fan_duty));
 
         step
     }
@@ -76,13 +86,12 @@ impl ThermalDaemon {
         initial_config: InitialConfig,
         reload_rx: Receiver<ConfigReloadEvent>,
         socket_path: &str,
-        debug_mode: bool,
     ) -> BuccaneerResult<()> {
-        let mut devices = HashMap::new();
+        let mut devices: HashMap<String, Box<dyn CoolingDevice>> = HashMap::new();
         for dev_spec in initial_config.devices {
             match dev_spec.open_device() {
                 Ok(dev) => {
-                    devices.insert(dev_spec.name.clone(), dev);
+                    devices.insert(dev_spec.name, dev);
                 }
                 Err(err) => {
                     error!("Failed to open device '{}': {}", dev_spec.name, err);
@@ -95,16 +104,14 @@ impl ThermalDaemon {
             return Err(BuccaneerError::Config("No devices initialized".to_string()));
         }
 
-        let mut regulators: Vec<Regulator> = initial_config
+        let mut cooling_loops: Vec<CoolingLoop> = initial_config
             .loops
             .iter()
-            .map(Regulator::from_spec)
-            .collect();
+            .map(CoolingLoop::from_spec)
+            .collect::<BuccaneerResult<Vec<_>>>()?;
 
-        // Shared state for Prometheus server
         let shared_state: Arc<RwLock<Option<AppState>>> = Arc::new(RwLock::new(None));
 
-        // Start Prometheus HTTP server if enabled
         let _metrics_server = if initial_config.metrics_enabled {
             Some(MetricsServer::start(
                 initial_config.metrics_port,
@@ -114,42 +121,73 @@ impl ThermalDaemon {
             None
         };
 
-        // Bind UNIX domain socket
         let listener = bind_socket(socket_path)?;
-        let clients: Arc<Mutex<Vec<UnixStream>>> = Arc::new(Mutex::new(Vec::new()));
-        let (command_tx, command_rx) = mpsc::channel();
+        let clients: Arc<Mutex<Vec<(u64, UnixStream)>>> = Arc::new(Mutex::new(Vec::new()));
+        let (event_tx, event_rx) = mpsc::channel();
 
-        // Spawn socket accept thread
+        // Forward config reload events into the unified daemon event channel.
+        let reload_tx = event_tx.clone();
+        thread::spawn(move || {
+            while let Ok(event) = reload_rx.recv() {
+                if reload_tx.send(DaemonEvent::Reload(event)).is_err() {
+                    break;
+                }
+            }
+        });
+
+        // Accept UNIX socket client connections.
         let clients_clone = clients.clone();
-        let command_tx_clone = command_tx.clone();
         let shared_state_clone = shared_state.clone();
         thread::spawn(move || {
+            let mut next_client_id: u64 = 1;
             for stream_res in listener.incoming() {
                 match stream_res {
                     Ok(mut stream) => {
-                        info!("New client connected to UNIX socket");
-                        // Send initial state immediately if available
+                        let client_id = next_client_id;
+                        next_client_id = next_client_id.wrapping_add(1);
+                        info!("New client {} connected to UNIX socket", client_id);
+                        let _ = stream.set_write_timeout(Some(CLIENT_WRITE_TIMEOUT));
+
+                        // Push the latest state immediately before registering for broadcasts.
+                        let initial_frame = {
+                            let lock = shared_state_clone.read().unwrap_or_else(|e| e.into_inner());
+                            lock.as_ref().and_then(|state| {
+                                serialize_message(&ServerMessageRef::StateSnapshot(state)).ok()
+                            })
+                        };
+                        if let Some(frame) = initial_frame
+                            && write_frame(&mut stream, frame.as_bytes()).is_err()
                         {
-                            let lock = shared_state_clone.read().unwrap();
-                            if let Some(ref state) = *lock {
-                                let _ = send_message(
-                                    &mut stream,
-                                    &ServerMessage::StateSnapshot(state.clone()),
-                                );
+                            continue;
+                        }
+
+                        match stream.try_clone() {
+                            Ok(stream_clone) => {
+                                clients_clone
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .push((client_id, stream_clone));
+                            }
+                            Err(e) => {
+                                warn!("Failed to clone client {} socket: {}", client_id, e);
+                                continue;
                             }
                         }
-                        if let Ok(stream_clone) = stream.try_clone() {
-                            clients_clone.lock().unwrap().push(stream_clone);
-                        }
-                        let tx = command_tx_clone.clone();
+
+                        let tx = event_tx.clone();
                         thread::spawn(move || {
                             let mut reader = BufReader::new(stream);
                             while let Ok(Some(msg)) =
                                 receive_message::<_, ClientMessage>(&mut reader)
                             {
-                                let _ = tx.send(msg);
+                                if tx
+                                    .send(DaemonEvent::ClientCommand { client_id, msg })
+                                    .is_err()
+                                {
+                                    break;
+                                }
                             }
-                            info!("Client disconnected");
+                            info!("Client {} disconnected", client_id);
                         });
                     }
                     Err(e) => {
@@ -159,147 +197,85 @@ impl ThermalDaemon {
             }
         });
 
-        // Run operational control loop
         let mut tick_rate = initial_config.tick_rate;
         let mut last_tick = Instant::now();
 
-        // Helper to collect a global snapshot from all devices
-        let get_global_snapshot = |devices_map: &mut HashMap<String, Box<dyn CoolingDevice>>| -> crate::cooler::DeviceSnapshot {
-            let mut global = crate::cooler::DeviceSnapshot::default();
-            for (dev_name, dev) in devices_map {
-                if let Ok(snap) = dev.read_snapshot() {
-                    for (sensor, temp) in snap.temperatures {
-                        global.temperatures.insert(format!("{}/{}", dev_name, sensor), temp);
-                    }
-                    for (fan, rpm) in snap.fan_rpms {
-                        global.fan_rpms.insert(format!("{}/{}", dev_name, fan), rpm);
-                    }
-                }
-            }
-            global
-        };
-
-        // Helper to format regulator state for AppState
-        let format_regulator_state = |r: &Regulator,
-                                      global_snap: &crate::cooler::DeviceSnapshot,
-                                      engine_status: String|
-         -> RegulatorState {
-            let status_text = format_loop_status(r, global_snap, &engine_status);
-            RegulatorState {
-                name: r.name.clone(),
-                target: r.engine.target_temp(),
-                temp_history: r.temp_history.clone(),
-                fan_history: r.fan_history.clone(),
-                status_text,
-            }
-        };
-
-        // Broadcast initial state
-        let global_snap = get_global_snapshot(&mut devices);
+        let global_snap = collect_global_snapshot(&mut devices);
         let mut current_app_state = AppState {
-            regulators: regulators
+            regulators: cooling_loops
                 .iter()
-                .map(|r| format_regulator_state(r, &global_snap, "Initializing".to_string()))
+                .map(|r| build_regulator_state(r, &global_snap, "Initializing"))
                 .collect(),
-            global_snapshot: global_snap.clone(),
+            global_snapshot: global_snap,
         };
-
-        {
-            let mut lock = shared_state.write().unwrap();
-            *lock = Some(current_app_state.clone());
-        }
-
-        if debug_mode {
-            info!(
-                "[DEBUG] Initial state initialized with {} cooling loops",
-                current_app_state.regulators.len()
-            );
-        }
+        store_shared_state(&shared_state, &current_app_state);
+        debug!(
+            "Initial state initialized with {} cooling loops",
+            current_app_state.regulators.len()
+        );
 
         loop {
             let mut state_changed = false;
+            let mut direct_replies: Vec<u64> = Vec::new();
 
-            // Handle config file reloads
-            while let Ok(event) = reload_rx.try_recv() {
-                info!("Applying validated config reload event");
-                tick_rate = event.tick_rate;
-                for update in &event.updated_setpoints {
-                    if let Some(reg) = regulators.iter_mut().find(|r| r.name == update.loop_name) {
-                        reg.engine.set_target_temp(update.new_target_temp);
-                        if let Some(state_reg) = current_app_state
-                            .regulators
-                            .iter_mut()
-                            .find(|r| r.name == update.loop_name)
-                        {
-                            state_reg.target = update.new_target_temp;
-                        }
-                        info!(
-                            "Updated setpoint for {}: {:.2}°C",
-                            reg.name, update.new_target_temp
-                        );
-                    }
-                }
-                state_changed = true;
-            }
-
-            // Handle IPC commands from TUI clients
-            while let Ok(cmd) = command_rx.try_recv() {
-                match cmd {
-                    ClientMessage::SetTarget {
-                        regulator_idx,
-                        target,
-                    } => {
-                        if regulator_idx < regulators.len() {
-                            regulators[regulator_idx].engine.set_target_temp(target);
-                            current_app_state.regulators[regulator_idx].target = target;
-                            state_changed = true;
-                            debug!(
-                                "Client set target for loop {} to {:.2}°C",
-                                regulator_idx, target
-                            );
-                        }
-                    }
-                    ClientMessage::GetState => {
-                        state_changed = true; // Force broadcast
-                    }
-                    ClientMessage::Quit => {
-                        info!("Received Quit command from client. Shutting down daemon.");
+            let remaining = tick_rate.saturating_sub(last_tick.elapsed());
+            match event_rx.recv_timeout(remaining) {
+                Ok(first_event) => {
+                    if handle_event(
+                        first_event,
+                        &mut tick_rate,
+                        &mut cooling_loops,
+                        &mut current_app_state,
+                        &mut state_changed,
+                        &mut direct_replies,
+                    ) {
                         return Ok(());
                     }
-                }
-            }
-
-            if last_tick.elapsed() >= tick_rate {
-                let elapsed = last_tick.elapsed();
-                last_tick = Instant::now();
-
-                debug!("Control loop tick: elapsed={:?}", elapsed);
-
-                // 1. Read: Get global snapshot
-                let global_snap = get_global_snapshot(&mut devices);
-
-                // 2. Evaluate and collect writes
-                let mut consolidated_duties: HashMap<
-                    String,
-                    HashMap<String, crate::cooler::FanDuty>,
-                > = HashMap::new();
-                let mut regulator_statuses = Vec::new();
-
-                for regulator in &mut regulators {
-                    let step = regulator.tick(&global_snap, elapsed);
-                    regulator_statuses.push(step.status_message.clone());
-
-                    for fan_target in &regulator.fan_targets {
-                        if let Some((dev_name, fan_label)) = split_fully_qualified(fan_target) {
-                            consolidated_duties
-                                .entry(dev_name.to_string())
-                                .or_default()
-                                .insert(fan_label.to_string(), step.duty);
+                    while let Ok(ev) = event_rx.try_recv() {
+                        if handle_event(
+                            ev,
+                            &mut tick_rate,
+                            &mut cooling_loops,
+                            &mut current_app_state,
+                            &mut state_changed,
+                            &mut direct_replies,
+                        ) {
+                            return Ok(());
                         }
                     }
                 }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    warn!("Daemon event channel closed unexpectedly");
+                    return Ok(());
+                }
+            }
 
-                // 3. Write: Dispatch duties to devices
+            let now = Instant::now();
+            let elapsed = now.duration_since(last_tick);
+            if elapsed >= tick_rate {
+                last_tick = now;
+                debug!("Control loop tick: elapsed={:?}", elapsed);
+
+                // 1. Read: Poll all devices in parallel to build global snapshot.
+                let global_snap = collect_global_snapshot(&mut devices);
+
+                // 2. Evaluate loops and consolidate conflicting fan targets by highest duty.
+                let mut consolidated_duties: HashMap<String, HashMap<String, FanDuty>> =
+                    HashMap::new();
+                let mut loop_statuses = Vec::with_capacity(cooling_loops.len());
+
+                for cooling_loop in &mut cooling_loops {
+                    let step = cooling_loop.tick(&global_snap, elapsed);
+                    record_loop_duties(
+                        &mut consolidated_duties,
+                        &cooling_loop.fan_targets,
+                        step.duty,
+                    );
+                    loop_statuses.push(step.status_message);
+                }
+
+                // 3. Write: Dispatch one consolidated duty batch per device.
                 for (dev_name, duties) in consolidated_duties {
                     if let Some(dev) = devices.get_mut(&dev_name)
                         && let Err(err) = dev.apply_duties(&duties)
@@ -308,22 +284,15 @@ impl ThermalDaemon {
                     }
                 }
 
-                // 4. Update AppState
+                // 4. Refresh shared AppState for Prometheus and IPC clients.
                 current_app_state = AppState {
-                    regulators: regulators
+                    regulators: cooling_loops
                         .iter()
-                        .enumerate()
-                        .map(|(idx, r)| {
-                            format_regulator_state(r, &global_snap, regulator_statuses[idx].clone())
-                        })
+                        .zip(loop_statuses.iter())
+                        .map(|(r, status)| build_regulator_state(r, &global_snap, status))
                         .collect(),
-                    global_snapshot: global_snap.clone(),
+                    global_snapshot: global_snap,
                 };
-
-                {
-                    let mut lock = shared_state.write().unwrap();
-                    *lock = Some(current_app_state.clone());
-                }
 
                 for reg in &current_app_state.regulators {
                     debug!(
@@ -336,123 +305,267 @@ impl ThermalDaemon {
             }
 
             if state_changed {
-                // Broadcast to all connected clients
-                let mut clients_lock = clients.lock().unwrap();
-                clients_lock.retain_mut(|client_stream| {
-                    send_message(
-                        client_stream,
-                        &ServerMessage::StateSnapshot(current_app_state.clone()),
-                    )
-                    .is_ok()
-                });
+                store_shared_state(&shared_state, &current_app_state);
+                broadcast_state(&clients, &current_app_state, None);
+            } else if !direct_replies.is_empty() {
+                broadcast_state(&clients, &current_app_state, Some(&direct_replies));
             }
-
-            thread::sleep(Duration::from_millis(10));
         }
     }
 }
 
+/// Processes a single daemon event. Returns `true` when shutdown is requested.
+fn handle_event(
+    event: DaemonEvent,
+    tick_rate: &mut Duration,
+    cooling_loops: &mut [CoolingLoop],
+    current_app_state: &mut AppState,
+    state_changed: &mut bool,
+    direct_replies: &mut Vec<u64>,
+) -> bool {
+    match event {
+        DaemonEvent::Reload(reload) => {
+            info!("Applying validated config reload event");
+            *tick_rate = reload.tick_rate;
+            for update in &reload.updated_setpoints {
+                if let Some((idx, cooling_loop)) = cooling_loops
+                    .iter_mut()
+                    .enumerate()
+                    .find(|(_, r)| r.name == update.loop_name)
+                {
+                    cooling_loop.engine.set_target_temp(update.new_target_temp);
+                    let applied = cooling_loop.engine.target_temp();
+                    if let Some(state_reg) = current_app_state.regulators.get_mut(idx) {
+                        state_reg.target = applied;
+                    }
+                    info!(
+                        "Updated setpoint for {}: {:.2}°C",
+                        cooling_loop.name, applied
+                    );
+                }
+            }
+            *state_changed = true;
+        }
+        DaemonEvent::ClientCommand { client_id, msg } => match msg {
+            ClientMessage::SetTarget {
+                regulator_idx,
+                target,
+            } => {
+                if !target.is_finite() {
+                    warn!("Ignoring non-finite SetTarget from client {}", client_id);
+                    return false;
+                }
+                if let Some(cooling_loop) = cooling_loops.get_mut(regulator_idx) {
+                    cooling_loop.engine.set_target_temp(target);
+                    let applied = cooling_loop.engine.target_temp();
+                    if let Some(state_reg) = current_app_state.regulators.get_mut(regulator_idx) {
+                        state_reg.target = applied;
+                    }
+                    *state_changed = true;
+                    debug!(
+                        "Client {} set target for loop {} to {:.2}°C",
+                        client_id, regulator_idx, applied
+                    );
+                }
+            }
+            ClientMessage::GetState => {
+                if !direct_replies.contains(&client_id) {
+                    direct_replies.push(client_id);
+                }
+            }
+            ClientMessage::Quit => {
+                info!(
+                    "Received Quit command from client {}. Shutting down daemon.",
+                    client_id
+                );
+                return true;
+            }
+        },
+    }
+    false
+}
+
+/// Polls all devices in parallel using scoped threads and prefixes channel keys with device names.
+fn collect_global_snapshot(
+    devices: &mut HashMap<String, Box<dyn CoolingDevice>>,
+) -> DeviceSnapshot {
+    let mut global = DeviceSnapshot::default();
+    if devices.len() <= 1 {
+        for (dev_name, dev) in devices.iter_mut() {
+            match dev.read_snapshot() {
+                Ok(snap) => merge_device_snapshot(&mut global, dev_name, snap),
+                Err(err) => warn!("Failed to read snapshot from '{}': {}", dev_name, err),
+            }
+        }
+        return global;
+    }
+
+    let results: Vec<(&str, BuccaneerResult<DeviceSnapshot>)> = thread::scope(|scope| {
+        let handles: Vec<_> = devices
+            .iter_mut()
+            .map(|(dev_name, dev)| {
+                let name = dev_name.as_str();
+                scope.spawn(move || (name, dev.read_snapshot()))
+            })
+            .collect();
+
+        handles
+            .into_iter()
+            .filter_map(|handle| match handle.join() {
+                Ok(res) => Some(res),
+                Err(_) => {
+                    error!("Device polling thread panicked");
+                    None
+                }
+            })
+            .collect()
+    });
+
+    for (dev_name, res) in results {
+        match res {
+            Ok(snap) => merge_device_snapshot(&mut global, dev_name, snap),
+            Err(err) => warn!("Failed to read snapshot from '{}': {}", dev_name, err),
+        }
+    }
+    global
+}
+
+fn merge_device_snapshot(global: &mut DeviceSnapshot, dev_name: &str, snap: DeviceSnapshot) {
+    for (sensor, temp) in snap.temperatures {
+        global
+            .temperatures
+            .insert(format!("{dev_name}/{sensor}"), temp);
+    }
+    for (fan, rpm) in snap.fan_rpms {
+        global.fan_rpms.insert(format!("{dev_name}/{fan}"), rpm);
+    }
+}
+
+/// Records commanded duty for each `"Device/Fan"` target, resolving conflicts by keeping the highest duty.
+fn record_loop_duties(
+    consolidated: &mut HashMap<String, HashMap<String, FanDuty>>,
+    fan_targets: &[String],
+    duty: FanDuty,
+) {
+    for fan_target in fan_targets {
+        if let Some((dev_name, fan_label)) = split_qualified_name(fan_target) {
+            consolidated
+                .entry(dev_name.to_string())
+                .or_default()
+                .entry(fan_label.to_string())
+                .and_modify(|existing| *existing = (*existing).max(duty))
+                .or_insert(duty);
+        }
+    }
+}
+
+fn store_shared_state(shared: &RwLock<Option<AppState>>, state: &AppState) {
+    let mut lock = shared.write().unwrap_or_else(|e| e.into_inner());
+    *lock = Some(state.clone());
+}
+
+fn broadcast_state(
+    clients: &Mutex<Vec<(u64, UnixStream)>>,
+    state: &AppState,
+    only_clients: Option<&[u64]>,
+) {
+    let frame = match serialize_message(&ServerMessageRef::StateSnapshot(state)) {
+        Ok(json) => json,
+        Err(err) => {
+            error!("Failed to serialize AppState snapshot: {}", err);
+            return;
+        }
+    };
+    let bytes = frame.as_bytes();
+    let mut clients_lock = clients.lock().unwrap_or_else(|e| e.into_inner());
+    clients_lock.retain_mut(|(id, stream)| {
+        if let Some(targets) = only_clients
+            && !targets.contains(id)
+        {
+            return true;
+        }
+        write_frame(stream, bytes).is_ok()
+    });
+}
+
+fn build_regulator_state(
+    r: &CoolingLoop,
+    global_snap: &DeviceSnapshot,
+    engine_status: &str,
+) -> RegulatorState {
+    RegulatorState {
+        name: r.name.clone(),
+        target: r.engine.target_temp(),
+        temp_history: r.temp_history.clone(),
+        fan_history: r.fan_history.clone(),
+        status_text: format_loop_status(r, global_snap, engine_status),
+    }
+}
+
 fn format_loop_status(
-    r: &Regulator,
-    global_snap: &crate::cooler::DeviceSnapshot,
+    r: &CoolingLoop,
+    global_snap: &DeviceSnapshot,
     engine_status: &str,
 ) -> String {
-    let mut lines = Vec::new();
-    lines.push(engine_status.to_string());
-    lines.push("".to_string());
+    let mut lines = vec![engine_status.to_string(), String::new()];
 
-    let associated_devices = get_associated_devices(r);
+    for dev in associated_devices(r) {
+        lines.push(format!("[{dev}]"));
+        let prefix = format!("{dev}/");
 
-    for dev in associated_devices {
-        lines.push(format!("[{}]", dev));
+        let mut dev_temps: Vec<(&str, String)> = global_snap
+            .temperatures
+            .iter()
+            .filter_map(|(k, &v)| {
+                k.strip_prefix(&prefix)
+                    .map(|label| (label, format!("{v:.1}°C")))
+            })
+            .collect();
+        append_aligned_section(&mut lines, "Temps", &mut dev_temps);
 
-        let prefix = format!("{}/", dev);
+        let mut dev_fans: Vec<(&str, String)> = global_snap
+            .fan_rpms
+            .iter()
+            .filter_map(|(k, &v)| {
+                k.strip_prefix(&prefix)
+                    .map(|label| (label, format!("{v} RPM")))
+            })
+            .collect();
+        append_aligned_section(&mut lines, "Fans", &mut dev_fans);
 
-        // Collect and sort temps for this device
-        let mut dev_temps = Vec::new();
-        for (k, &v) in &global_snap.temperatures {
-            if let Some(label) = k.strip_prefix(&prefix) {
-                dev_temps.push((label, v));
-            }
-        }
-        dev_temps.sort_by_key(|x| x.0);
-
-        if !dev_temps.is_empty() {
-            lines.push("  Temps:".to_string());
-            let max_temp_len = dev_temps.iter().map(|x| x.0.len()).max().unwrap_or(0);
-            let val_strs: Vec<String> = dev_temps.iter().map(|x| format!("{:.1}°C", x.1)).collect();
-            let max_val_len = val_strs.iter().map(|s| s.len()).max().unwrap_or(0);
-            for (idx, (label, _)) in dev_temps.iter().enumerate() {
-                let pad = " ".repeat(max_temp_len - label.len() + 1);
-                lines.push(format!(
-                    "    {}:{}{:>width$}",
-                    label,
-                    pad,
-                    val_strs[idx],
-                    width = max_val_len
-                ));
-            }
-        }
-
-        // Collect and sort fans for this device
-        let mut dev_fans = Vec::new();
-        for (k, &v) in &global_snap.fan_rpms {
-            if let Some(label) = k.strip_prefix(&prefix) {
-                dev_fans.push((label, v));
-            }
-        }
-        dev_fans.sort_by_key(|x| x.0);
-
-        if !dev_fans.is_empty() {
-            lines.push("  Fans:".to_string());
-            let max_fan_len = dev_fans.iter().map(|x| x.0.len()).max().unwrap_or(0);
-            let val_strs: Vec<String> = dev_fans.iter().map(|x| format!("{} RPM", x.1)).collect();
-            let max_val_len = val_strs.iter().map(|s| s.len()).max().unwrap_or(0);
-            for (idx, (label, _)) in dev_fans.iter().enumerate() {
-                let pad = " ".repeat(max_fan_len - label.len() + 1);
-                lines.push(format!(
-                    "    {}:{}{:>width$}",
-                    label,
-                    pad,
-                    val_strs[idx],
-                    width = max_val_len
-                ));
-            }
-        }
-        lines.push("".to_string());
+        lines.push(String::new());
     }
 
     lines.join("\n")
 }
 
-fn get_associated_devices(r: &Regulator) -> Vec<String> {
-    let mut devices = std::collections::HashSet::new();
-    for sensor in &r.sensors {
-        if let Some((dev, _)) = split_fully_qualified(sensor) {
-            devices.insert(dev.to_string());
-        }
+fn append_aligned_section(lines: &mut Vec<String>, header: &str, rows: &mut [(&str, String)]) {
+    if rows.is_empty() {
+        return;
     }
-    for fan in &r.fan_targets {
-        if let Some((dev, _)) = split_fully_qualified(fan) {
-            devices.insert(dev.to_string());
-        }
+    rows.sort_by_key(|(label, _)| *label);
+    lines.push(format!("  {header}:"));
+    let max_label = rows.iter().map(|(l, _)| l.len()).max().unwrap_or(0);
+    let max_val = rows.iter().map(|(_, v)| v.len()).max().unwrap_or(0);
+    for (label, val) in rows {
+        let gap = max_label - label.len() + 1;
+        lines.push(format!("    {label}:{:gap$}{val:>max_val$}", ""));
     }
-    let mut v: Vec<_> = devices.into_iter().collect();
-    v.sort();
-    v
 }
 
-fn split_fully_qualified(s: &str) -> Option<(&str, &str)> {
-    let (dev, label) = s.split_once('/')?;
-    Some((dev, label))
+fn associated_devices(r: &CoolingLoop) -> BTreeSet<&str> {
+    r.sensors
+        .iter()
+        .chain(r.fan_targets.iter())
+        .filter_map(|addr| split_qualified_name(addr).map(|(dev, _)| dev))
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
-
     use super::*;
-    use crate::cooler::DeviceSnapshot;
-    use crate::cooler::FanDuty;
+    use crate::cooler::FakeCoolingDevice;
+    use crate::ipc::ServerMessage;
     use crate::regulator::{RegulationStrategy, RegulatorConfig, SensorWeighting};
 
     #[test]
@@ -482,7 +595,7 @@ mod tests {
             engine_config,
         };
 
-        let mut regulator = Regulator::from_spec(&spec);
+        let mut cooling_loop = CoolingLoop::from_spec(&spec).unwrap();
 
         let mut global_snap = DeviceSnapshot::default();
         global_snap
@@ -492,9 +605,61 @@ mod tests {
             .fan_rpms
             .insert("Fake Device/Pump Speed".to_string(), 1200);
 
-        let step = regulator.tick(&global_snap, Duration::from_secs(5));
+        let step = cooling_loop.tick(&global_snap, Duration::from_secs(5));
 
-        assert_eq!(regulator.temp_history.last().unwrap().1, 45.0);
+        assert_eq!(cooling_loop.temp_history.last().unwrap().1, 45.0);
         assert!(step.duty.value() > 20);
+    }
+
+    #[test]
+    fn test_conflicting_fan_duties_pick_highest() {
+        let mut consolidated = HashMap::new();
+        let shared = vec!["Cmdr/Rad 1".to_string()];
+
+        record_loop_duties(&mut consolidated, &shared, FanDuty::new(75).unwrap());
+        record_loop_duties(&mut consolidated, &shared, FanDuty::new(40).unwrap());
+        assert_eq!(consolidated["Cmdr"]["Rad 1"].value(), 75);
+
+        record_loop_duties(&mut consolidated, &shared, FanDuty::new(90).unwrap());
+        assert_eq!(consolidated["Cmdr"]["Rad 1"].value(), 90);
+    }
+
+    #[test]
+    fn test_parallel_global_snapshot_collection() {
+        let dev_a = FakeCoolingDevice::new(DeviceSnapshot {
+            temperatures: HashMap::from([("Temp A".to_string(), 32.5)]),
+            fan_rpms: HashMap::from([("Fan A".to_string(), 900)]),
+        });
+        let dev_b = FakeCoolingDevice::new(DeviceSnapshot {
+            temperatures: HashMap::from([("Temp B".to_string(), 41.0)]),
+            fan_rpms: HashMap::from([("Fan B".to_string(), 1500)]),
+        });
+
+        let mut devices: HashMap<String, Box<dyn CoolingDevice>> = HashMap::new();
+        devices.insert("Alpha".to_string(), Box::new(dev_a));
+        devices.insert("Beta".to_string(), Box::new(dev_b));
+
+        let snap = collect_global_snapshot(&mut devices);
+        assert_eq!(snap.temperatures.get("Alpha/Temp A"), Some(&32.5));
+        assert_eq!(snap.temperatures.get("Beta/Temp B"), Some(&41.0));
+        assert_eq!(snap.fan_rpms.get("Alpha/Fan A"), Some(&900));
+        assert_eq!(snap.fan_rpms.get("Beta/Fan B"), Some(&1500));
+    }
+
+    #[test]
+    fn test_server_message_ref_matches_owned_serialization() {
+        let state = AppState {
+            regulators: vec![RegulatorState {
+                name: "Loop".to_string(),
+                target: 40.0,
+                temp_history: vec![(0.0, 39.0)],
+                fan_history: vec![30],
+                status_text: "OK".to_string(),
+            }],
+            global_snapshot: DeviceSnapshot::default(),
+        };
+        let borrowed = serialize_message(&ServerMessageRef::StateSnapshot(&state)).unwrap();
+        let owned = serialize_message(&ServerMessage::StateSnapshot(state)).unwrap();
+        assert_eq!(borrowed, owned);
     }
 }

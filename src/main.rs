@@ -109,7 +109,7 @@ fn main() -> BuccaneerResult<()> {
                 }
             };
 
-        daemon::ThermalDaemon::run(initial_config, reload_rx, socket_path, debug_mode)?;
+        daemon::ThermalDaemon::run(initial_config, reload_rx, socket_path)?;
         Ok(())
     } else {
         // Run frontend TUI dashboard by default or when "ui" subcommand is invoked
