@@ -1,5 +1,5 @@
 use crate::error::BuccaneerResult;
-use clap::{Arg, Command};
+use clap::{Arg, ArgAction, Command};
 use log::error;
 
 mod commander_core;
@@ -14,12 +14,14 @@ mod regulator;
 mod telemetry;
 mod tui;
 
-fn main() -> BuccaneerResult<()> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+const DEFAULT_CONFIG_PATH: &str = "buccaneer.toml";
 
+fn main() -> BuccaneerResult<()> {
     let matches = Command::new("buccaneer")
-        .version("1.0")
-        .about("Regulates fan speeds and monitors cooling devices via a client-server IPC architecture.")
+        .version(env!("CARGO_PKG_VERSION"))
+        .about(
+            "Regulates fan speeds and monitors cooling devices via a client-server IPC architecture.",
+        )
         .subcommand_required(false)
         .arg(
             Arg::new("socket")
@@ -36,49 +38,60 @@ fn main() -> BuccaneerResult<()> {
                         .short('c')
                         .long("config")
                         .help("Path to TOML config file")
-                        .default_value("buccaneer.toml"),
+                        .default_value(DEFAULT_CONFIG_PATH),
                 )
                 .arg(
                     Arg::new("target")
                         .short('t')
                         .long("target")
-                        .help("Target temperature override (between 0 and 100)")
-                        .value_parser(clap::value_parser!(u8).range(0..100)),
+                        .help("Target temperature override (0 to 100 °C)")
+                        .value_parser(clap::value_parser!(u8).range(0..=100)),
                 )
                 .arg(
                     Arg::new("delta")
                         .short('d')
                         .long("delta")
-                        .help("Delta between operational ticks override")
-                        .value_parser(clap::value_parser!(u8).range(0..100)),
+                        .help("Operational tick interval override in seconds (1 to 100)")
+                        .value_parser(clap::value_parser!(u8).range(1..=100)),
                 )
                 .arg(
                     Arg::new("mock")
                         .short('m')
                         .long("mock")
                         .help("Run in mock device mode")
-                        .action(clap::ArgAction::SetTrue),
+                        .action(ArgAction::SetTrue),
                 )
                 .arg(
                     Arg::new("debug")
                         .long("debug")
                         .help("Print detailed operational logs to stdout/stderr")
-                        .action(clap::ArgAction::SetTrue),
+                        .action(ArgAction::SetTrue),
                 ),
         )
-        .subcommand(
-            Command::new("ui")
-                .about("Runs the frontend TUI monitoring dashboard"),
-        )
+        .subcommand(Command::new("ui").about("Runs the frontend TUI monitoring dashboard"))
         .get_matches();
 
-    let socket_path = matches.get_one::<String>("socket").unwrap();
+    let debug_mode = matches
+        .subcommand_matches("daemon")
+        .is_some_and(|m| m.get_flag("debug"));
+    let default_log_level = if debug_mode { "debug" } else { "info" };
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(default_log_level))
+        .init();
+
+    let socket_path = matches
+        .get_one::<String>("socket")
+        .map(String::as_str)
+        .unwrap_or(ipc::DEFAULT_SOCKET_PATH);
 
     if let Some(daemon_matches) = matches.subcommand_matches("daemon") {
-        let config_path = daemon_matches.get_one::<String>("config").unwrap();
-        let mock_mode = *daemon_matches.get_one::<bool>("mock").unwrap();
-        let debug_mode = *daemon_matches.get_one::<bool>("debug").unwrap();
-        let cli_target = daemon_matches.get_one::<u8>("target").map(|t| *t as f32);
+        let config_path = daemon_matches
+            .get_one::<String>("config")
+            .map(String::as_str)
+            .unwrap_or(DEFAULT_CONFIG_PATH);
+        let mock_mode = daemon_matches.get_flag("mock");
+        let cli_target = daemon_matches
+            .get_one::<u8>("target")
+            .map(|t| f32::from(*t));
         let cli_delta = daemon_matches.get_one::<u8>("delta").copied();
 
         let overrides = config::CliOverrides {
