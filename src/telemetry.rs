@@ -141,6 +141,7 @@ mod tests {
             temp_history: vec![(0.0, 38.5)],
             fan_history: vec![45],
             status_text: "OK".to_string(),
+            associated_devices: Vec::new(),
         };
 
         let mut global_snap = DeviceSnapshot::default();
@@ -182,6 +183,7 @@ mod tests {
             temp_history: vec![],
             fan_history: vec![60],
             status_text: String::new(),
+            associated_devices: Vec::new(),
         };
         let state = AppState {
             regulators: vec![reg],

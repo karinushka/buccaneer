@@ -112,6 +112,23 @@ impl ThermalDaemon {
 
         let shared_state: Arc<RwLock<Option<AppState>>> = Arc::new(RwLock::new(None));
 
+        let mut tick_rate = initial_config.tick_rate;
+        let mut last_tick = Instant::now();
+
+        let global_snap = collect_global_snapshot(&mut devices);
+        let mut current_app_state = AppState {
+            regulators: cooling_loops
+                .iter()
+                .map(|r| build_regulator_state(r, "Initializing"))
+                .collect(),
+            global_snapshot: global_snap,
+        };
+        store_shared_state(&shared_state, &current_app_state);
+        debug!(
+            "Initial state initialized with {} cooling loops",
+            current_app_state.regulators.len()
+        );
+
         let _metrics_server = if initial_config.metrics_enabled {
             Some(MetricsServer::start(
                 initial_config.metrics_port,
@@ -197,23 +214,6 @@ impl ThermalDaemon {
             }
         });
 
-        let mut tick_rate = initial_config.tick_rate;
-        let mut last_tick = Instant::now();
-
-        let global_snap = collect_global_snapshot(&mut devices);
-        let mut current_app_state = AppState {
-            regulators: cooling_loops
-                .iter()
-                .map(|r| build_regulator_state(r, &global_snap, "Initializing"))
-                .collect(),
-            global_snapshot: global_snap,
-        };
-        store_shared_state(&shared_state, &current_app_state);
-        debug!(
-            "Initial state initialized with {} cooling loops",
-            current_app_state.regulators.len()
-        );
-
         loop {
             let mut state_changed = false;
             let mut direct_replies: Vec<u64> = Vec::new();
@@ -289,7 +289,7 @@ impl ThermalDaemon {
                     regulators: cooling_loops
                         .iter()
                         .zip(loop_statuses.iter())
-                        .map(|(r, status)| build_regulator_state(r, &global_snap, status))
+                        .map(|(r, status)| build_regulator_state(r, status))
                         .collect(),
                     global_snapshot: global_snap,
                 };
@@ -488,68 +488,17 @@ fn broadcast_state(
     });
 }
 
-fn build_regulator_state(
-    r: &CoolingLoop,
-    global_snap: &DeviceSnapshot,
-    engine_status: &str,
-) -> RegulatorState {
+fn build_regulator_state(r: &CoolingLoop, engine_status: &str) -> RegulatorState {
     RegulatorState {
         name: r.name.clone(),
         target: r.engine.target_temp(),
         temp_history: r.temp_history.clone(),
         fan_history: r.fan_history.clone(),
-        status_text: format_loop_status(r, global_snap, engine_status),
-    }
-}
-
-fn format_loop_status(
-    r: &CoolingLoop,
-    global_snap: &DeviceSnapshot,
-    engine_status: &str,
-) -> String {
-    let mut lines = vec![engine_status.to_string(), String::new()];
-
-    for dev in associated_devices(r) {
-        lines.push(format!("[{dev}]"));
-        let prefix = format!("{dev}/");
-
-        let mut dev_temps: Vec<(&str, String)> = global_snap
-            .temperatures
-            .iter()
-            .filter_map(|(k, &v)| {
-                k.strip_prefix(&prefix)
-                    .map(|label| (label, format!("{v:.1}°C")))
-            })
-            .collect();
-        append_aligned_section(&mut lines, "Temps", &mut dev_temps);
-
-        let mut dev_fans: Vec<(&str, String)> = global_snap
-            .fan_rpms
-            .iter()
-            .filter_map(|(k, &v)| {
-                k.strip_prefix(&prefix)
-                    .map(|label| (label, format!("{v} RPM")))
-            })
-            .collect();
-        append_aligned_section(&mut lines, "Fans", &mut dev_fans);
-
-        lines.push(String::new());
-    }
-
-    lines.join("\n")
-}
-
-fn append_aligned_section(lines: &mut Vec<String>, header: &str, rows: &mut [(&str, String)]) {
-    if rows.is_empty() {
-        return;
-    }
-    rows.sort_by_key(|(label, _)| *label);
-    lines.push(format!("  {header}:"));
-    let max_label = rows.iter().map(|(l, _)| l.len()).max().unwrap_or(0);
-    let max_val = rows.iter().map(|(_, v)| v.len()).max().unwrap_or(0);
-    for (label, val) in rows {
-        let gap = max_label - label.len() + 1;
-        lines.push(format!("    {label}:{:gap$}{val:>max_val$}", ""));
+        status_text: engine_status.to_string(),
+        associated_devices: associated_devices(r)
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
     }
 }
 
@@ -655,6 +604,7 @@ mod tests {
                 temp_history: vec![(0.0, 39.0)],
                 fan_history: vec![30],
                 status_text: "OK".to_string(),
+                associated_devices: Vec::new(),
             }],
             global_snapshot: DeviceSnapshot::default(),
         };

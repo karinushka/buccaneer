@@ -17,6 +17,8 @@ pub struct RegulatorState {
     pub temp_history: Vec<(f64, f64)>,
     pub fan_history: Vec<u64>,
     pub status_text: String,
+    #[serde(default)]
+    pub associated_devices: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -157,6 +159,7 @@ mod tests {
                     temp_history: vec![(0.0, 42.0)],
                     fan_history: vec![50],
                     status_text: "OK".to_string(),
+                    associated_devices: vec!["Mock Device".to_string()],
                 }],
                 global_snapshot: DeviceSnapshot::default(),
             };
