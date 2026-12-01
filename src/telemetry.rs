@@ -10,10 +10,16 @@ pub struct MetricsServer {
 
 impl MetricsServer {
     /// Spawns the HTTP metrics server on the specified port.
-    pub fn start(port: u16, shared_state: Arc<RwLock<Option<AppState>>>) -> crate::error::BuccaneerResult<Self> {
+    pub fn start(
+        port: u16,
+        shared_state: Arc<RwLock<Option<AppState>>>,
+    ) -> crate::error::BuccaneerResult<Self> {
         let addr = format!("0.0.0.0:{}", port);
         let server = Server::http(&addr).map_err(|e| {
-            crate::error::BuccaneerError::Config(format!("Failed to start metrics server on {}: {}", addr, e))
+            crate::error::BuccaneerError::Config(format!(
+                "Failed to start metrics server on {}: {}",
+                addr, e
+            ))
         })?;
 
         info!("Prometheus metrics server listening on http://{}", addr);
@@ -29,8 +35,14 @@ impl MetricsServer {
 
                 let response = tiny_http::Response::from_string(body)
                     .with_status_code(200)
-                    .with_header(tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"text/plain; version=0.0.4; charset=utf-8"[..]).unwrap());
-                
+                    .with_header(
+                        tiny_http::Header::from_bytes(
+                            &b"Content-Type"[..],
+                            &b"text/plain; version=0.0.4; charset=utf-8"[..],
+                        )
+                        .unwrap(),
+                    );
+
                 if let Err(e) = request.respond(response) {
                     warn!("Failed to respond to metrics request: {}", e);
                 }
@@ -48,10 +60,10 @@ pub fn format_prometheus_metrics(state: &AppState) -> String {
     // 1. Temperatures
     out.push_str("# HELP buccaneer_temperature_celsius Current temperature reading in Celsius\n");
     out.push_str("# TYPE buccaneer_temperature_celsius gauge\n");
-    
+
     let mut temps: Vec<_> = state.global_snapshot.temperatures.iter().collect();
     temps.sort_by_key(|(k, _)| (*k).clone());
-    
+
     for (k, &temp) in temps {
         if let Some((device, sensor)) = split_fully_qualified(k) {
             out.push_str(&format!(
@@ -64,10 +76,10 @@ pub fn format_prometheus_metrics(state: &AppState) -> String {
     // 2. Fan Speeds (RPM)
     out.push_str("\n# HELP buccaneer_fan_speed_rpm Current fan speed in RPM\n");
     out.push_str("# TYPE buccaneer_fan_speed_rpm gauge\n");
-    
+
     let mut fans: Vec<_> = state.global_snapshot.fan_rpms.iter().collect();
     fans.sort_by_key(|(k, _)| (*k).clone());
-    
+
     for (k, &rpm) in fans {
         if let Some((device, fan)) = split_fully_qualified(k) {
             out.push_str(&format!(
@@ -99,8 +111,8 @@ fn split_fully_qualified(s: &str) -> Option<(&str, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ipc::RegulatorState;
     use crate::cooler::DeviceSnapshot;
+    use crate::ipc::RegulatorState;
     use std::collections::HashMap;
 
     #[test]
@@ -116,9 +128,15 @@ mod tests {
         };
 
         let mut global_snap = DeviceSnapshot::default();
-        global_snap.temperatures.insert("Hydro Platinum/Liquid".to_string(), 38.5);
-        global_snap.temperatures.insert("Hydro Platinum/VRM".to_string(), 50.0);
-        global_snap.fan_rpms.insert("Hydro Platinum/Fan 1".to_string(), 1200);
+        global_snap
+            .temperatures
+            .insert("Hydro Platinum/Liquid".to_string(), 38.5);
+        global_snap
+            .temperatures
+            .insert("Hydro Platinum/VRM".to_string(), 50.0);
+        global_snap
+            .fan_rpms
+            .insert("Hydro Platinum/Fan 1".to_string(), 1200);
 
         let state = AppState {
             regulators: vec![reg],
@@ -133,9 +151,10 @@ mod tests {
         assert!(output.contains(
             "buccaneer_temperature_celsius{device=\"Hydro Platinum\",sensor=\"VRM\"} 50.00"
         ));
-        assert!(output.contains(
-            "buccaneer_fan_speed_rpm{device=\"Hydro Platinum\",fan=\"Fan 1\"} 1200"
-        ));
+        assert!(
+            output
+                .contains("buccaneer_fan_speed_rpm{device=\"Hydro Platinum\",fan=\"Fan 1\"} 1200")
+        );
         assert!(output.contains("buccaneer_fan_duty_percent{device=\"Front Hydro\"} 45"));
     }
 }

@@ -533,7 +533,10 @@ impl ConfigManager {
         let mut loops = Vec::new();
 
         for loop_cfg in toml_cfg.loops {
-            let target_val = overrides.target_temp.or(loop_cfg.target).unwrap_or(global_target);
+            let target_val = overrides
+                .target_temp
+                .or(loop_cfg.target)
+                .unwrap_or(global_target);
             if !(0.0..=100.0).contains(&target_val) {
                 return Err(BuccaneerError::Config(format!(
                     "Invalid target temp for loop '{}': {}",
@@ -745,7 +748,14 @@ mod tests {
         let initial = ConfigManager::load_only(&config_path, overrides).unwrap();
         assert_eq!(initial.loops.len(), 1);
         let spec = &initial.loops[0];
-        if let RegulationStrategy::Pid { kp, ki, kd, max_integral, .. } = spec.engine_config.strategy {
+        if let RegulationStrategy::Pid {
+            kp,
+            ki,
+            kd,
+            max_integral,
+            ..
+        } = spec.engine_config.strategy
+        {
             assert_eq!(kp, 10.0);
             assert_eq!(ki, 0.5);
             assert_eq!(kd, 5.0);

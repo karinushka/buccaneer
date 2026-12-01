@@ -1,9 +1,7 @@
-
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::cooler::{Cooler, CoolingDevice, DeviceSnapshot, FanDuty};
 use crate::error::{BuccaneerError, BuccaneerResult};
@@ -111,7 +109,6 @@ impl<C: Cooler + 'static> CommanderCore<C> {
         }
         Ok(output)
     }
-
 
     /// Reads multi-packet endpoint data from the Commander Core.
     fn read_data(cooler: &mut C, mode: &[u8], data_type: &[u8]) -> BuccaneerResult<Vec<u8>> {
@@ -304,7 +301,6 @@ impl<C: Cooler + 'static> CommanderCore<C> {
 
             Ok(())
         })?;
-
 
         Ok(CommanderCore {
             inner: Arc::new(Mutex::new(inner)),
@@ -835,4 +831,3 @@ mod tests {
         assert!(commander.apply_duties(&duties).is_ok());
     }
 }
-

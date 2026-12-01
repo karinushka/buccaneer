@@ -79,7 +79,8 @@ impl FrontendDashboard {
                             optimistic_targets.retain(|&idx, entry| {
                                 let (val, ts) = *entry;
                                 let expired = ts.elapsed() >= Duration::from_millis(1500);
-                                let caught_up = idx < state.regulators.len() && state.regulators[idx].target == val;
+                                let caught_up = idx < state.regulators.len()
+                                    && state.regulators[idx].target == val;
                                 !expired && !caught_up
                             });
                             app_state = Some(state);
@@ -121,7 +122,13 @@ impl FrontendDashboard {
                         let stripes = Layout::vertical(constraints).split(main_area);
                         for i in 0..regulators_len {
                             let opt_target = optimistic_targets.get(&i).map(|&(val, _)| val);
-                            render_regulator(frame, stripes[i], &state.regulators[i], focus == i, opt_target);
+                            render_regulator(
+                                frame,
+                                stripes[i],
+                                &state.regulators[i],
+                                focus == i,
+                                opt_target,
+                            );
                         }
                     } else {
                         let p = Paragraph::new("No active cooling loops found in daemon.")
@@ -226,7 +233,6 @@ fn render_regulator(
     render_status(frame, right, state);
 }
 
-
 fn render_status(frame: &mut Frame, rect: Rect, state: &RegulatorState) {
     let text_block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -249,7 +255,12 @@ fn render_fan_speed(frame: &mut Frame, rect: Rect, state: &RegulatorState) {
     frame.render_widget(sparkline, rect);
 }
 
-fn render_temp_graph(frame: &mut Frame, rect: Rect, state: &RegulatorState, opt_target: Option<f32>) {
+fn render_temp_graph(
+    frame: &mut Frame,
+    rect: Rect,
+    state: &RegulatorState,
+    opt_target: Option<f32>,
+) {
     let target = opt_target.unwrap_or(state.target);
     let y_min = (target - 10.0).max(0.0) as f64;
     let y_max = (target + 10.0).min(100.0) as f64;

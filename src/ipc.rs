@@ -28,7 +28,6 @@ pub struct AppState {
     pub global_snapshot: DeviceSnapshot,
 }
 
-
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub enum ServerMessage {
     StateSnapshot(AppState),
@@ -189,7 +188,6 @@ mod tests {
                 global_snapshot: DeviceSnapshot::default(),
             };
             send_message(&mut stream, &ServerMessage::StateSnapshot(state))
-
                 .expect("Should send state");
         });
 
